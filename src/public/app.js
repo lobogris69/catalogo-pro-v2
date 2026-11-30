@@ -4,7 +4,7 @@
 // Versión visible de la app. IMPORTANTE: subirla a la vez que CACHE_VERSION en
 // sw.js (app.js y sw.js se cachean juntos en el shell del SW, así que esta
 // constante refleja la versión REALMENTE cargada, no la última del servidor).
-const APP_VERSION = 'v339 · 8 nov 2026';
+const APP_VERSION = 'v340 · 30 nov 2026';
 const API = '';
 
 // ============================================================================
@@ -12296,6 +12296,33 @@ async function _pintarReservadoCliente(clientId, reservadoActual) {
     </select>
     <span id="reservado-msg" style="margin-left:6px"></span>`;
 }
+// CLIENTE COMPARTIDO (30-nov-2026). Solo admin. Casillas en la ficha: el cliente sigue siendo
+// de su comercial, pero también lo ven los marcados aunque su zona lo excluya.
+async function _pintarCompartidoCliente(clientId, compartidoActual) {
+  const box = document.getElementById('compartido-cliente-box');
+  if (!box) return;
+  const coms = await _cargarComercialesParaReserva();
+  const act = new Set((compartidoActual || []).map(Number));
+  box.innerHTML = `
+    <span style="color:var(--gris-texto)">👥 Compartido también con:</span>
+    ${ayuda('El cliente sigue siendo de su comercial, pero los que marques aquí también lo ven en su lista, su planning y su mapa, aunque su zona no lo incluya. Útil cuando una farmacia de otro comercial la visita también alguien más (por ejemplo, Eva en la Ribera navarra).')}
+    <span style="display:inline-flex;flex-wrap:wrap;gap:4px 12px;margin-left:6px;vertical-align:middle">
+      ${coms.map(u => `<label style="display:inline-flex;align-items:center;gap:5px;min-height:32px;cursor:pointer">
+        <input type="checkbox" class="compartido-chk" value="${u.id}" ${act.has(Number(u.id)) ? 'checked' : ''} onchange="compartirCliente(${clientId})" style="width:18px;height:18px">${escape(u.name)}</label>`).join('')}
+    </span>
+    <span id="compartido-msg" style="margin-left:6px"></span>`;
+}
+async function compartirCliente(clientId) {
+  const msg = document.getElementById('compartido-msg');
+  const ids = [...document.querySelectorAll('.compartido-chk:checked')].map(x => Number(x.value));
+  if (msg) { msg.textContent = '…'; msg.style.color = ''; }
+  try {
+    await api('/api/clients/' + clientId + '/compartido', { method: 'PUT', body: { user_ids: ids } });
+    if (msg) { msg.textContent = '✓ guardado'; msg.style.color = '#16a34a'; }
+  } catch (e) {
+    if (msg) { msg.textContent = '✗ ' + e.message; msg.style.color = '#dc2626'; }
+  }
+}
 async function reservarCliente(clientId, userId) {
   const msg = document.getElementById('reservado-msg');
   if (msg) msg.textContent = '…';
@@ -12342,7 +12369,7 @@ async function renderDetalleCliente(id) {
               ${c.commercial_code ? ` · Comercial asignado: ${escape(c.commercial_code)}` : ''}
               ${c.categoria ? ` · Categoría ${escape(c.categoria)}` : ''}
             </div>
-            ${esAdminReal() && !impersonating ? `<div id="reservado-cliente-box" style="margin-top:6px;font-size:12px">⏳</div>` : ''}
+            ${esAdminReal() && !impersonating ? `<div id="reservado-cliente-box" style="margin-top:6px;font-size:12px">⏳</div><div id="compartido-cliente-box" style="margin-top:6px;font-size:12px"></div>` : ''}
           </div>
           <div style="display:flex; gap:6px; align-self:flex-start; flex-wrap:wrap; align-items:center">
             ${esAdminReal() && !impersonating
@@ -12429,7 +12456,7 @@ async function renderDetalleCliente(id) {
     // Cargar estadísticas en paralelo (no bloquea el render principal)
     cargarStatsCliente(id);
     // Control "cliente reservado" (solo admin real): selector de comercial.
-    if (esAdminReal() && !impersonating) _pintarReservadoCliente(id, c.reservado_user_id);
+    if (esAdminReal() && !impersonating) { _pintarReservadoCliente(id, c.reservado_user_id); _pintarCompartidoCliente(id, c.compartido_con); }
   } catch (err) {
     $v.innerHTML = `<div class="contenedor"><div class="error-msg">${escape(err.message)}</div></div>`;
   }

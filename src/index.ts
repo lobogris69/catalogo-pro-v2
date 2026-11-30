@@ -993,6 +993,13 @@ async function initDB(): Promise<void> {
       ALTER TABLE clients ADD COLUMN IF NOT EXISTS reservado_user_id INTEGER REFERENCES users(id) ON DELETE SET NULL;
       CREATE INDEX IF NOT EXISTS idx_clients_reservado ON clients(reservado_user_id) WHERE reservado_user_id IS NOT NULL;
 
+      -- CLIENTE COMPARTIDO (30-nov-2026). Lo contrario de reservado: el cliente sigue siendo
+      -- de su comercial, pero ADEMÁS lo ven los comerciales de esta lista aunque su zona lo
+      -- excluya. Caso real: Eva tiene Navarra «todos menos el código 2» (Fernando) y no le
+      -- salían las farmacias de Andosilla y la Ribera, que también visita.
+      ALTER TABLE clients ADD COLUMN IF NOT EXISTS compartido_con INTEGER[] NOT NULL DEFAULT '{}';
+      CREATE INDEX IF NOT EXISTS idx_clients_compartido ON clients USING GIN (compartido_con);
+
       -- VARIOS CODIGOS DE SAGE POR COMERCIAL. Un comercial puede llevar mas de una
       -- cartera (Eva lleva la suya y ademas la de otra persona en Navarra), y con un
       -- solo codigo (sage_commercial_code) se le quedaba fuera media zona.
@@ -1997,7 +2004,7 @@ app.get('/api/health', async (_req, res) => {
       // Marca del build: se sube A MANO en cada cambio de BACKEND. Sin esto no hay
       // forma de saber si Railway ya sirve el codigo nuevo (el APP_VERSION del
       // frontend solo delata los cambios de app.js) y se acaba depurando a ciegas.
-      build: 'v339c-nombres-utf8-27nov',
+      build: 'v340-cliente-compartido-30nov',
       service: 'CatalogPRO v2',
       db_ms: Date.now() - t0,
       uptime_s: Math.round(process.uptime()),
@@ -4355,6 +4362,24 @@ app.put('/api/clients/:id/reservado', verifyToken, requireRealAdmin, async (req:
     const r = await pool.query(
       `UPDATE clients SET reservado_user_id=$1, updated_at=NOW() WHERE id=$2 RETURNING id, razon_social, reservado_user_id`,
       [uid, id]);
+    if (!r.rows.length) { res.status(404).json({ success: false, error: 'Cliente no encontrado' }); return; }
+    res.json({ success: true, client: r.rows[0] });
+  } catch (e) { res.status(500).json({ success: false, error: (e as Error).message }); }
+});
+
+// COMPARTIR un cliente con comerciales (solo admin). user_ids=[] lo deja solo para su zona.
+// Lo ven ademas de los que ya lo veian por codigo o zona (ver filtroClientesVisibles).
+app.put('/api/clients/:id/compartido', verifyToken, requireRealAdmin, async (req: AuthRequest, res: Response) => {
+  try {
+    const id = Number(req.params.id);
+    const ids = Array.isArray(req.body?.user_ids) ? [...new Set(req.body.user_ids.map(Number).filter((n: number) => n > 0))] : [];
+    if (ids.length) {
+      const u = await pool.query(`SELECT COUNT(*)::int n FROM users WHERE id = ANY($1::int[]) AND role='sales'`, [ids]);
+      if (u.rows[0].n !== ids.length) { res.status(400).json({ success: false, error: 'Alguno no es un comercial' }); return; }
+    }
+    const r = await pool.query(
+      `UPDATE clients SET compartido_con=$1::int[], updated_at=NOW() WHERE id=$2 RETURNING id, razon_social, compartido_con`,
+      [ids, id]);
     if (!r.rows.length) { res.status(404).json({ success: false, error: 'Cliente no encontrado' }); return; }
     res.json({ success: true, client: r.rows[0] });
   } catch (e) { res.status(500).json({ success: false, error: (e as Error).message }); }
@@ -7164,7 +7189,9 @@ async function filtroClientesVisibles(userId: number, params: any[], alias = 'c'
   const base = ors.length ? `(${ors.join(' OR ')})` : 'FALSE';
   // Los marcados "no lo visito" nunca salen: son clientes que Sage le asigna pero que
   // no son de su ruta (clubs, tiendas...).
-  return ` AND (${alias}.reservado_user_id = $${pMe} OR (${alias}.reservado_user_id IS NULL AND ${base})) AND ${alias}.no_visitar = FALSE`;
+  // CLIENTE COMPARTIDO: si está compartido con él, lo ve aunque su zona lo excluya (salvo
+  // que esté reservado a otro: la reserva manda).
+  return ` AND (${alias}.reservado_user_id = $${pMe} OR (${alias}.reservado_user_id IS NULL AND (${base} OR $${pMe} = ANY(${alias}.compartido_con)))) AND ${alias}.no_visitar = FALSE`;
 }
 
 function isEffectiveSales(req: AuthRequest): boolean {
