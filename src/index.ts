@@ -1735,6 +1735,31 @@ async function initDB(): Promise<void> {
         PRIMARY KEY (grupo_id, cn)
       );
       CREATE INDEX IF NOT EXISTS idx_bonif_cn_cn ON bonif_cn(cn);
+      -- v346 (4-dic-2026): ETIQUETA NUEVA en CATALOGOS PARALELOS. La lamina de siempre no
+      -- se toca: encima se pinta una etiqueta propia con CN, PVL, PVPR, oferta e IVA sacados
+      -- de Sage / tarifa / ficha de bonificaciones. Estado por catalogo: 'no' (nadie la ve),
+      -- 'prueba' (solo el admin, lamina a lamina) y 'activa' (la ven todos). Revisada por lamina.
+      ALTER TABLE catalogs ADD COLUMN IF NOT EXISTS etiqueta_nueva VARCHAR(12) DEFAULT 'no';
+      ALTER TABLE sheets ADD COLUMN IF NOT EXISTS etiqueta_revisada_at TIMESTAMP;
+      ALTER TABLE sheets ADD COLUMN IF NOT EXISTS etiqueta_revisada_por VARCHAR(100);
+      -- Laboratorios que solo marcan PVL (Essity): la etiqueta no lleva PVPR.
+      ALTER TABLE proveedor_alias ADD COLUMN IF NOT EXISTS solo_pvl BOOLEAN DEFAULT FALSE;
+      -- BLOQUE de etiqueta (formato completo: CN, PVL, PVPR, oferta, IVA) para laminas en
+      -- las que el precio va en un bloque y hay que tapar tambien CN u oferta impresos.
+      -- Donde no hay bloque, la etiqueta es una pildora sobre cada lamina_recuadro.
+      CREATE TABLE IF NOT EXISTS lamina_etiqueta (
+        id         SERIAL PRIMARY KEY,
+        sheet_id   INTEGER NOT NULL REFERENCES sheets(id) ON DELETE CASCADE,
+        product_id INTEGER REFERENCES products(id) ON DELETE SET NULL,
+        x REAL NOT NULL, y REAL NOT NULL, ancho REAL NOT NULL, alto REAL NOT NULL,
+        lineas     VARCHAR(80) NOT NULL DEFAULT 'cn,pvl,pvpr,oferta,iva',
+        tam_rel    REAL NOT NULL DEFAULT 1.8,
+        tapar      JSONB NOT NULL DEFAULT '[]'::jsonb,
+        activo     BOOLEAN NOT NULL DEFAULT TRUE,
+        created_at TIMESTAMP DEFAULT NOW(),
+        updated_at TIMESTAMP DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_lam_etiq_sheet ON lamina_etiqueta(sheet_id);
 
       -- ====================================================================
       -- AULA DE FORMACIÓN
@@ -2084,7 +2109,7 @@ app.get('/api/health', async (_req, res) => {
       // Marca del build: se sube A MANO en cada cambio de BACKEND. Sin esto no hay
       // forma de saber si Railway ya sirve el codigo nuevo (el APP_VERSION del
       // frontend solo delata los cambios de app.js) y se acaba depurando a ciegas.
-      build: 'v345-cruce-cn7-3dic',
+      build: 'v346-etiqueta-nueva-4dic',
       service: 'CatalogPRO v2',
       db_ms: Date.now() - t0,
       uptime_s: Math.round(process.uptime()),
@@ -10549,6 +10574,247 @@ app.delete('/api/recuadros/:id', verifyToken, requireRealAdmin, async (req: Auth
     logSheetChangeAgrupado('updated_precios', r.rows[0].sheet_id, { id: req.user?.id, name: req.user?.name }, 'cuadro de precio borrado');
     res.json({ success: true });
   } catch (e) { res.status(400).json({ success: false, error: (e as Error).message }); }
+});
+
+// ============================================================================
+// v346 ETIQUETA NUEVA (catalogos paralelos). Reglas de Fernando (3-dic-2026):
+//  - Si el articulo esta en Sage, MANDA SAGE; si no, la tarifa del laboratorio.
+//  - PVPR: los laboratorios «solo PVL» (Essity) no llevan; en las lineas N+N (1+1, 3+3)
+//    el PVP = PVL de Sage x 2; si no, el PVPR de Sage o, si falta, el de la tarifa.
+//  - IVA: manda el OFICIAL de la tarifa del laboratorio; si no hay tarifa, el grupo de Sage.
+//  - Oferta: la ficha de bonificaciones (por CN, CN7 o EAN).
+//  - Articulo de baja: la etiqueta avisa «Ya no disponible».
+// Nada se escribe: solo se calcula. Los avisos son para la revision lamina a lamina.
+// ============================================================================
+const IVA_GRUPO_SAGE: Record<string, number> = { '1': 21, '2': 10, '3': 4 };
+
+function _fmtEurEtq(n: number): string { return n.toFixed(2).replace('.', ',') + ' €'; }
+
+function _textoEscalones(g: any): string {
+  const esc = Array.isArray(g.escalones) ? g.escalones : [];
+  const partes = esc.map((e: any) => {
+    if (e && e.regalo != null) return `${e.uds}+${e.regalo}`;
+    if (e && e.dto != null) return `${e.uds} uds −${String(e.dto).replace('.', ',')} %`;
+    return '';
+  }).filter(Boolean);
+  if (!partes.length) return '';
+  return (g.contexto === 'lote' ? 'Expositor: ' : '') + partes.join(' · ') + (g.ambito === 'combinable' ? ' (combinable)' : '');
+}
+
+async function datosEtiquetaNueva(productIds: number[]): Promise<Record<number, any>> {
+  const out: Record<number, any> = {};
+  const ids = Array.from(new Set(productIds.filter(n => Number.isInteger(n) && n > 0)));
+  if (!ids.length) return out;
+  const prods = (await pool.query(
+    `SELECT p.id, p.codigo, p.nombre, p.ean, p.precio_pvf_1, p.precio_pvpr_1, p.precio_pvf, p.precio_pvp,
+            p.iva_group, p.activo, p.es_baja, p.pendiente_alta, p.codigo_proveedor, p.oferta_texto,
+            COALESCE(pa.solo_pvl, FALSE) AS solo_pvl
+       FROM products p LEFT JOIN proveedor_alias pa ON pa.codigo_proveedor = p.codigo_proveedor
+      WHERE p.id = ANY($1::int[])`, [ids])).rows;
+  // Linea de tarifa activa mas reciente: por product_id (cruzada) o por EAN (pendientes de alta).
+  const eans = prods.map((p: any) => p.ean).filter((e: any) => e && /^\d{8,14}$/.test(String(e)));
+  const tar = (await pool.query(
+    `SELECT DISTINCT ON (k) k, l.pvl, l.pvpr, l.iva, l.n_mas_n, l.bonificacion, t.nombre AS tarifa
+       FROM (SELECT l.*, COALESCE('p' || l.product_id, 'e' || l.ean) AS k FROM tarifa_lab_linea l) l
+       JOIN tarifa_lab t ON t.id = l.tarifa_id AND t.activa
+      WHERE l.product_id = ANY($1::int[]) OR (l.product_id IS NULL AND l.ean = ANY($2::text[]))
+      ORDER BY k, t.cargada_at DESC, l.id`, [ids, eans])).rows;
+  const tarMap: Record<string, any> = {};
+  tar.forEach((t: any) => { tarMap[t.k] = t; });
+  // Ficha de bonificaciones: el CN puede estar guardado con 6 o 7 cifras, o ser un EAN.
+  const cnsDe = (p: any): string[] => {
+    const c = String(p.codigo || '').trim(); const s: string[] = [];
+    if (/^\d{6}$/.test(c)) { s.push(c); const c7 = cnConControl(c); if (c7) s.push(c7); }
+    else if (/^\d{7}$/.test(c)) { s.push(c, c.slice(0, 6)); }
+    else if (c) s.push(c);
+    if (p.ean) s.push(String(p.ean));
+    return s;
+  };
+  const todosCn = Array.from(new Set(prods.flatMap(cnsDe)));
+  const bon = todosCn.length ? (await pool.query(
+    `SELECT b.cn, b.sin_bonificacion, g.id, g.nombre, g.ambito, g.contexto, g.escalones
+       FROM bonif_cn b JOIN bonif_grupo g ON g.id = b.grupo_id AND g.activo
+      WHERE b.cn = ANY($1::text[]) ORDER BY (g.contexto = 'lote'), g.id`, [todosCn])).rows : [];
+  for (const p of prods) {
+    const avisos: string[] = [];
+    const t = tarMap['p' + p.id] || (p.ean ? tarMap['e' + p.ean] : null);
+    const num = (v: any) => (v == null || v === '' || !Number.isFinite(Number(v)) || Number(v) <= 0) ? null : Number(v);
+    const enSage = !p.pendiente_alta && !/^PEND-/i.test(String(p.codigo || ''));
+    // --- PVL
+    let pvl: number | null = num(p.precio_pvf_1) ?? num(p.precio_pvf);
+    let fuentePvl = enSage ? 'sage' : 'ficha';
+    if (pvl == null && t && num(t.pvl) != null) { pvl = num(t.pvl); fuentePvl = 'tarifa'; }
+    if (pvl == null) avisos.push('Sin PVL: no se pinta precio (queda el impreso)');
+    else if (t && num(t.pvl) != null && Math.abs(num(t.pvl)! - pvl) > 0.011 && fuentePvl !== 'tarifa')
+      avisos.push(`PVL ${_fmtEurEtq(pvl)} en Sage; la tarifa «${t.tarifa}» dice ${_fmtEurEtq(num(t.pvl)!)}`);
+    // --- PVPR
+    let pvpr: number | null = null; let fuentePvpr = '';
+    if (p.solo_pvl) { fuentePvpr = 'solo_pvl'; }
+    else if (t && t.n_mas_n && pvl != null) { pvpr = Math.round(pvl * 2 * 100) / 100; fuentePvpr = 'n_mas_n'; }
+    else {
+      const sPvpr = enSage ? (num(p.precio_pvpr_1) ?? num(p.precio_pvp)) : num(p.precio_pvp);
+      const tPvpr = t ? num(t.pvpr) : null;
+      if (sPvpr != null && (pvl == null || sPvpr > pvl)) { pvpr = sPvpr; fuentePvpr = enSage ? 'sage' : 'ficha'; }
+      else if (tPvpr != null) { pvpr = tPvpr; fuentePvpr = 'tarifa'; }
+      if (sPvpr != null && pvl != null && sPvpr <= pvl) avisos.push(`El PVPR de Sage (${_fmtEurEtq(sPvpr)}) no es mayor que el PVL: se ignora`);
+      if (pvpr != null && tPvpr != null && fuentePvpr !== 'tarifa' && Math.abs(tPvpr - pvpr) > 0.011)
+        avisos.push(`PVPR ${_fmtEurEtq(pvpr)} en Sage; la tarifa dice ${_fmtEurEtq(tPvpr)}`);
+      if (pvpr == null) avisos.push('Sin PVPR');
+    }
+    // --- IVA
+    let iva: number | null = t && num(t.iva) != null ? num(t.iva) : null;
+    if (iva == null && p.iva_group && IVA_GRUPO_SAGE[String(p.iva_group)] != null) iva = IVA_GRUPO_SAGE[String(p.iva_group)];
+    if (t && num(t.iva) != null && p.iva_group && IVA_GRUPO_SAGE[String(p.iva_group)] != null && IVA_GRUPO_SAGE[String(p.iva_group)] !== num(t.iva))
+      avisos.push(`IVA: la tarifa dice ${num(t.iva)} %, Sage tiene el grupo ${p.iva_group} (${IVA_GRUPO_SAGE[String(p.iva_group)]} %). Manda la tarifa`);
+    // --- CN (con su digito de control, como va impreso: 177770.6)
+    const c = String(p.codigo || '').trim();
+    let cn: string | null = null;
+    if (/^\d{6}$/.test(c)) { const c7 = cnConControl(c); cn = c7 ? c + '.' + c7.slice(6) : c; }
+    else if (/^\d{7}$/.test(c)) cn = c.slice(0, 6) + '.' + c.slice(6);
+    else if (!enSage) avisos.push('Pendiente de alta en Sage: aún no tiene C.N.');
+    // --- Oferta
+    const mis = new Set(cnsDe(p));
+    const grupos = bon.filter((b: any) => mis.has(String(b.cn)));
+    let oferta = '';
+    if (grupos.some((g: any) => g.sin_bonificacion)) oferta = '';
+    else if (grupos.length) oferta = grupos.map(_textoEscalones).filter(Boolean).join(' / ');
+    else if (t && t.n_mas_n && t.bonificacion) oferta = String(t.bonificacion);
+    else if (p.oferta_texto) oferta = String(p.oferta_texto);
+    const baja = !!p.es_baja || p.activo === false;
+    if (baja) avisos.push('Dado de baja en Sage: la etiqueta dice «Ya no disponible»');
+    out[p.id] = {
+      nombre: p.nombre, cn, ean: p.ean || null, pvl, pvpr, iva, oferta, baja,
+      fuente_pvl: fuentePvl, fuente_pvpr: fuentePvpr, n_mas_n: !!(t && t.n_mas_n), avisos
+    };
+  }
+  return out;
+}
+
+// GET la etiqueta nueva de una lamina: posiciones (pildoras = lamina_recuadro; bloques =
+// lamina_etiqueta), zonas de articulos de baja y los datos calculados. Si el catalogo no
+// la tiene 'activa', solo el admin recibe algo (es la version paralela en pruebas).
+app.get('/api/sheets/:sheetId/etiqueta-nueva', verifyToken, async (req: AuthRequest, res: Response) => {
+  try {
+    const sheetId = Number(req.params.sheetId);
+    const sh = await pool.query(
+      `SELECT s.id, s.etiqueta_revisada_at, s.etiqueta_revisada_por, c.id AS catalog_id, COALESCE(c.etiqueta_nueva,'no') AS estado
+         FROM sheets s JOIN catalogs c ON c.id = s.catalog_id WHERE s.id = $1`, [sheetId]);
+    if (!sh.rows.length) { res.status(404).json({ success: false, error: 'Lámina no encontrada' }); return; }
+    const s = sh.rows[0];
+    const esAdmin = (req.user as any)?.role === 'admin' || !!(req.user as any)?._realAdminId;
+    if (s.estado !== 'activa' && !esAdmin) { res.json({ success: true, estado: s.estado, visible: false }); return; }
+    const rec = (await pool.query(
+      `SELECT id, product_id, campo, x, y, ancho, alto, tam_rel, color_fondo FROM lamina_recuadro
+        WHERE sheet_id = $1 AND activo AND campo IN ('pvf','pvpr') ORDER BY id`, [sheetId])).rows;
+    const blq = (await pool.query(
+      `SELECT id, product_id, x, y, ancho, alto, lineas, tam_rel, tapar FROM lamina_etiqueta
+        WHERE sheet_id = $1 AND activo ORDER BY id`, [sheetId])).rows;
+    const zon = (await pool.query(
+      `SELECT id, product_id, x, y, ancho, alto FROM sheet_zones WHERE sheet_id = $1 AND product_id IS NOT NULL`, [sheetId])).rows;
+    const pids = [...rec, ...blq, ...zon].map((r: any) => Number(r.product_id)).filter(Boolean);
+    const datos = await datosEtiquetaNueva(pids);
+    const zonasBaja = zon.filter((z: any) => datos[z.product_id]?.baja);
+    // Tamano UNICO por lamina (la mediana): los recuadros se marcaron a mano y miden distinto.
+    const tams = rec.map((r: any) => Number(r.tam_rel)).filter((n: number) => n > 0).sort((a: number, b: number) => a - b);
+    const tamMediana = tams.length ? tams[Math.floor(tams.length / 2)] : 1.8;
+    res.json({
+      success: true, visible: true, estado: s.estado, catalog_id: s.catalog_id,
+      revisada_at: s.etiqueta_revisada_at, revisada_por: s.etiqueta_revisada_por,
+      tam_pildora: tamMediana, pildoras: rec, bloques: blq, zonas_baja: zonasBaja, datos
+    });
+  } catch (e) { res.status(500).json({ success: false, error: (e as Error).message }); }
+});
+
+// POST marcar/desmarcar una lamina como revisada con la etiqueta nueva (admin real).
+app.post('/api/sheets/:sheetId/etiqueta-revisada', verifyToken, requireRealAdmin, async (req: AuthRequest, res: Response) => {
+  try {
+    const si = req.body?.revisada !== false;
+    const r = await pool.query(
+      `UPDATE sheets SET etiqueta_revisada_at = ${si ? 'NOW()' : 'NULL'}, etiqueta_revisada_por = $2
+        WHERE id = $1 RETURNING etiqueta_revisada_at`, [Number(req.params.sheetId), si ? (req.user?.name || null) : null]);
+    if (!r.rows.length) { res.status(404).json({ success: false, error: 'Lámina no encontrada' }); return; }
+    res.json({ success: true, revisada_at: r.rows[0].etiqueta_revisada_at });
+  } catch (e) { res.status(500).json({ success: false, error: (e as Error).message }); }
+});
+
+// GET resumen de la etiqueta nueva de un catalogo: cuantas laminas revisadas y cuales faltan.
+app.get('/api/catalogs/:id/etiqueta-nueva', verifyToken, requireRealAdmin, async (req: AuthRequest, res: Response) => {
+  try {
+    const id = Number(req.params.id);
+    const c = await pool.query(`SELECT id, name, COALESCE(etiqueta_nueva,'no') AS estado FROM catalogs WHERE id = $1`, [id]);
+    if (!c.rows.length) { res.status(404).json({ success: false, error: 'Catálogo no encontrado' }); return; }
+    const l = (await pool.query(
+      `SELECT s.id, s.orden, s.titulo, s.etiqueta_revisada_at,
+              (SELECT count(*) FROM lamina_recuadro r WHERE r.sheet_id = s.id AND r.activo)::int AS n_pildoras,
+              (SELECT count(*) FROM lamina_etiqueta e WHERE e.sheet_id = s.id AND e.activo)::int AS n_bloques,
+              (SELECT count(*) FROM sheet_zones z WHERE z.sheet_id = s.id AND z.product_id IS NOT NULL)::int AS n_productos
+         FROM sheets s WHERE s.catalog_id = $1 AND NOT COALESCE(s.oculta, FALSE) ORDER BY s.orden, s.id`, [id])).rows;
+    res.json({
+      success: true, catalogo: c.rows[0], laminas: l,
+      total: l.length, revisadas: l.filter((x: any) => x.etiqueta_revisada_at).length,
+      con_etiqueta: l.filter((x: any) => x.n_pildoras + x.n_bloques > 0).length
+    });
+  } catch (e) { res.status(500).json({ success: false, error: (e as Error).message }); }
+});
+
+// PUT estado de la etiqueta nueva de un catalogo: 'no' | 'prueba' | 'activa' (admin real).
+// 'activa' = la ven TODOS los comerciales: solo cuando Fernando lo decida.
+app.put('/api/catalogs/:id/etiqueta-nueva', verifyToken, requireRealAdmin, async (req: AuthRequest, res: Response) => {
+  try {
+    const estado = String(req.body?.estado || '');
+    if (!['no', 'prueba', 'activa'].includes(estado)) { res.status(400).json({ success: false, error: 'estado: no | prueba | activa' }); return; }
+    const r = await pool.query(`UPDATE catalogs SET etiqueta_nueva = $2, updated_at = NOW() WHERE id = $1 RETURNING id, etiqueta_nueva`, [Number(req.params.id), estado]);
+    if (!r.rows.length) { res.status(404).json({ success: false, error: 'Catálogo no encontrado' }); return; }
+    res.json({ success: true, estado: r.rows[0].etiqueta_nueva });
+  } catch (e) { res.status(500).json({ success: false, error: (e as Error).message }); }
+});
+
+// Bloques de etiqueta: crear / cambiar / quitar (admin real).
+function _bloqueCampos(b: any): { cols: string[]; vals: any[] } {
+  const cols: string[] = []; const vals: any[] = [];
+  const push = (c: string, v: any) => { if (v !== undefined) { cols.push(c); vals.push(v); } };
+  if (b.product_id !== undefined) push('product_id', b.product_id ? Number(b.product_id) : null);
+  ['x', 'y', 'ancho', 'alto', 'tam_rel'].forEach(k => { if (b[k] !== undefined && Number.isFinite(Number(b[k]))) push(k, Number(b[k])); });
+  if (b.lineas !== undefined) {
+    const ok = String(b.lineas).split(',').map(s => s.trim()).filter(s => ['nombre', 'cn', 'pvl', 'pvpr', 'oferta', 'iva'].includes(s));
+    push('lineas', ok.join(',') || 'cn,pvl,pvpr,oferta,iva');
+  }
+  if (b.tapar !== undefined) {
+    const arr = Array.isArray(b.tapar) ? b.tapar.slice(0, 12).map((t: any) => ({
+      x: Number(t.x), y: Number(t.y), ancho: Number(t.ancho), alto: Number(t.alto),
+      color: /^#[0-9a-fA-F]{3,8}$/.test(String(t.color || '')) ? String(t.color) : '#ffffff'
+    })).filter((t: any) => [t.x, t.y, t.ancho, t.alto].every(Number.isFinite)) : [];
+    push('tapar', JSON.stringify(arr));
+  }
+  if (b.activo !== undefined) push('activo', !!b.activo);
+  return { cols, vals };
+}
+app.post('/api/sheets/:sheetId/etiquetas', verifyToken, requireRealAdmin, async (req: AuthRequest, res: Response) => {
+  try {
+    const b = req.body || {};
+    if (![b.x, b.y, b.ancho, b.alto].every((v: any) => Number.isFinite(Number(v)))) { res.status(400).json({ success: false, error: 'x/y/ancho/alto obligatorios (%)' }); return; }
+    const { cols, vals } = _bloqueCampos(b);
+    const allCols = ['sheet_id', ...cols]; const allVals = [Number(req.params.sheetId), ...vals];
+    const r = await pool.query(`INSERT INTO lamina_etiqueta (${allCols.join(',')}) VALUES (${allVals.map((_, i) => '$' + (i + 1)).join(',')}) RETURNING *`, allVals);
+    res.json({ success: true, bloque: r.rows[0] });
+  } catch (e) { res.status(500).json({ success: false, error: (e as Error).message }); }
+});
+app.put('/api/etiquetas/:id', verifyToken, requireRealAdmin, async (req: AuthRequest, res: Response) => {
+  try {
+    const { cols, vals } = _bloqueCampos(req.body || {});
+    if (!cols.length) { res.status(400).json({ success: false, error: 'nada que actualizar' }); return; }
+    vals.push(Number(req.params.id));
+    const r = await pool.query(`UPDATE lamina_etiqueta SET ${cols.map((c, i) => `${c} = $${i + 1}`).join(', ')}, updated_at = NOW() WHERE id = $${vals.length} RETURNING *`, vals);
+    if (!r.rows.length) { res.status(404).json({ success: false, error: 'No encontrado' }); return; }
+    res.json({ success: true, bloque: r.rows[0] });
+  } catch (e) { res.status(500).json({ success: false, error: (e as Error).message }); }
+});
+app.delete('/api/etiquetas/:id', verifyToken, requireRealAdmin, async (req: AuthRequest, res: Response) => {
+  try {
+    const r = await pool.query(`DELETE FROM lamina_etiqueta WHERE id = $1 RETURNING id`, [Number(req.params.id)]);
+    if (!r.rows.length) { res.status(404).json({ success: false, error: 'No encontrado' }); return; }
+    res.json({ success: true });
+  } catch (e) { res.status(500).json({ success: false, error: (e as Error).message }); }
 });
 
 // POST muestrear: dada una caja aproximada (%), afina caja + colores + tamano de fuente

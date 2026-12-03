@@ -4,7 +4,7 @@
 // Versión visible de la app. IMPORTANTE: subirla a la vez que CACHE_VERSION en
 // sw.js (app.js y sw.js se cachean juntos en el shell del SW, así que esta
 // constante refleja la versión REALMENTE cargada, no la última del servidor).
-const APP_VERSION = 'v345 · 3 dic 2026';
+const APP_VERSION = 'v346 · 4 dic 2026';
 const API = '';
 
 // ============================================================================
@@ -4444,9 +4444,10 @@ function pintarPresentacion(visibles) {
       <div class="visor-imagen-contenedor" id="visor-img-contenedor">
         <div class="visor-imagen-zoom" id="visor-img-zoom" style="transform: translate(${appState.visorPanX||0}px, ${appState.visorPanY||0}px) scale(${appState.visorZoom})">
           <div class="visor-imagen-wrapper" id="visor-imagen-wrapper" data-sheet-id="${sheet.id}">
-            <img src="${escape(srcLaminaVisor(sheet))}" data-original="${escape(vurl(sheet.imagen_path, sheet))}" class="visor-imagen" id="visor-imagen" alt="${escape(sheet.titulo || '')}" draggable="false" onload="_proporcionLamina(this);pintarRecuadrosPrecio()" onerror="_laminaSinVista(this)">
+            <img src="${escape(srcLaminaVisor(sheet))}" data-original="${escape(vurl(sheet.imagen_path, sheet))}" class="visor-imagen" id="visor-imagen" alt="${escape(sheet.titulo || '')}" draggable="false" onload="_proporcionLamina(this);pintarRecuadrosPrecio();pintarEtiquetaNueva()" onerror="_laminaSinVista(this)">
             ${pins}
             <div class="visor-recuadros-capa" id="visor-recuadros-capa"></div>
+            <div class="visor-etiqueta-capa" id="visor-etiqueta-capa"></div>
             <div class="visor-zonas-capa" id="visor-zonas-capa"></div>
           </div>
         </div>
@@ -4468,7 +4469,10 @@ function pintarPresentacion(visibles) {
       <div class="visor-export-bar">
         <button class="btn btn-secondary btn-pequeno" onclick="descargarLaminaHoy(${sheet.id})" title="Descarga esta lámina con los precios de hoy y las ofertas ya pintados (para WhatsApp, email...)">📥 Lámina con precios de hoy</button>
         <button class="btn btn-secondary btn-pequeno" onclick="descargarPdfCatalogoHoy(${_visorCatalog ? _visorCatalog.id : 'null'}, this)" title="Genera un PDF de TODO el catálogo con los precios de hoy y las ofertas">📄 PDF del catálogo (hoy)</button>
+        ${esAdminReal() && !impersonating ? `<button class="btn btn-pequeno" id="btn-etq-nueva" onclick="alternarEtiquetaNueva()" style="background:${_etqVerNueva ? '#cc007a' : '#fce7f3'};color:${_etqVerNueva ? '#fff' : '#9d174d'}" title="Versión PARALELA: la lámina con la etiqueta nueva (precios de Sage, CN, oferta e IVA). Los comerciales siguen viendo la de siempre hasta que actives el catálogo.">🏷️ Etiqueta nueva: ${_etqVerNueva ? 'SÍ' : 'NO'}</button>
+        ${ayuda('Catálogo paralelo: enseña esta lámina con la etiqueta nueva, sacada de Sage, de la tarifa del laboratorio y de la ficha de bonificaciones. Solo la ves tú. Revisa lámina a lámina y marca «Revisada». Cuando esté todo bien, se activa el catálogo y la verán los comerciales.', 'izq')}` : ''}
       </div>
+      <div id="visor-etq-panel"></div>
 
       ${appState.visitaActiva ? pintarPanelAnotaciones(sheet, numeroOriginal) : ''}
 
@@ -5044,6 +5048,7 @@ async function cargarZonasComercial() {
     pintarZonasComercial();
     if (navigator.onLine) {
       cargarRecuadrosLamina(sheetId);   // F3: recuadros tapar-reescribir
+      cargarEtiquetaNueva(sheetId);     // v346: etiqueta nueva (catálogo paralelo)
       cargarPreciosVigentesLamina(); // en segundo plano; repinta al llegar
       cargarOfertasLamina();         // F4: etiqueta de oferta vigente
     }
@@ -5180,7 +5185,140 @@ function pintarRecuadrosPrecio() {
   });
 }
 // Repintar al rotar/redimensionar (el px de la fuente depende del ancho renderizado).
-window.addEventListener('resize', () => { clearTimeout(window._recuadroResizeT); window._recuadroResizeT = setTimeout(pintarRecuadrosPrecio, 120); });
+window.addEventListener('resize', () => { clearTimeout(window._recuadroResizeT); window._recuadroResizeT = setTimeout(() => { pintarRecuadrosPrecio(); pintarEtiquetaNueva(); }, 120); });
+
+// ============================================================================
+// v346 ETIQUETA NUEVA — catálogo PARALELO (Fernando, 3-dic-2026). La lámina de siempre no
+// se toca: encima va una etiqueta propia con los datos de Sage, de la tarifa del laboratorio
+// y de la ficha de bonificaciones. El admin la enciende con «🏷️ Etiqueta nueva» y revisa
+// lámina a lámina; los comerciales solo la ven cuando el catálogo está 'activa'.
+// ============================================================================
+let _etqVerNueva = localStorage.getItem('cp_etq_nueva') === '1';
+let _etqNueva = null;      // respuesta del servidor para la lámina actual
+let _etqSheetId = null;
+
+function _etqVisible() {
+  if (!_etqNueva || !_etqNueva.visible) return false;
+  if (_etqNueva.estado === 'activa') return true;
+  return esAdminReal() && !impersonating && _etqVerNueva;
+}
+
+async function cargarEtiquetaNueva(sheetId) {
+  _etqSheetId = sheetId; _etqNueva = null;
+  pintarEtiquetaNueva();
+  // Al comercial solo le interesa si el catálogo la tiene activa; el servidor ya lo filtra.
+  try {
+    const r = await api('/api/sheets/' + sheetId + '/etiqueta-nueva');
+    if (_etqSheetId !== sheetId) return; // ya se pasó a otra lámina
+    _etqNueva = r;
+  } catch (e) { _etqNueva = null; }
+  pintarEtiquetaNueva();
+}
+
+function alternarEtiquetaNueva() {
+  _etqVerNueva = !_etqVerNueva;
+  localStorage.setItem('cp_etq_nueva', _etqVerNueva ? '1' : '0');
+  const b = document.getElementById('btn-etq-nueva');
+  if (b) {
+    b.style.background = _etqVerNueva ? '#cc007a' : '#fce7f3';
+    b.style.color = _etqVerNueva ? '#fff' : '#9d174d';
+    b.textContent = '🏷️ Etiqueta nueva: ' + (_etqVerNueva ? 'SÍ' : 'NO');
+  }
+  pintarEtiquetaNueva();
+}
+
+const _etqEur = n => (n == null ? '' : Number(n).toFixed(2).replace('.', ',') + ' €');
+
+function pintarEtiquetaNueva() {
+  const capa = document.getElementById('visor-etiqueta-capa');
+  const viejos = document.getElementById('visor-recuadros-capa');
+  const panel = document.getElementById('visor-etq-panel');
+  if (!capa) return;
+  capa.innerHTML = '';
+  const on = _etqVisible();
+  // Con la etiqueta nueva encendida, la reescritura antigua de precios no se pinta debajo.
+  if (viejos) viejos.style.display = on ? 'none' : '';
+  if (panel) panel.innerHTML = '';
+  if (!on) return;
+  const wrapper = document.getElementById('visor-imagen-wrapper');
+  const img = wrapper ? wrapper.querySelector('img') : null;
+  const anchoPx = wrapper ? wrapper.clientWidth : 0;
+  if (!anchoPx || (img && !(img.complete && img.naturalWidth > 0))) return; // se repinta en el onload
+  const E = _etqNueva, D = E.datos || {};
+  const px = rel => (rel * anchoPx / 100).toFixed(1) + 'px';
+  const add = (cls, x, y, w, h, bg) => {
+    const d = document.createElement('div');
+    d.className = cls;
+    d.style.left = x + '%'; d.style.top = y + '%'; d.style.width = w + '%'; d.style.height = h + '%';
+    if (bg) d.style.background = bg;
+    capa.appendChild(d); return d;
+  };
+  const conBloque = new Set((E.bloques || []).filter(b => b.product_id).map(b => Number(b.product_id)));
+  // 1) PÍLDORAS sobre cada precio impreso (tamaño único por lámina = la mediana).
+  (E.pildoras || []).forEach(r => {
+    const d = D[r.product_id];
+    // Tapa un poco más que el número viejo (como la reescritura antigua) para no dejar restos.
+    const x = r.x, y = r.y - r.alto * 0.12, w = r.ancho * 1.15, h = r.alto * 1.25;
+    if (conBloque.has(Number(r.product_id))) { add('etq-tapa', x, y, w, h, r.color_fondo || '#fff'); return; }
+    if (!d || d.baja) return; // de baja: lo tapa la banda; sin datos: queda el impreso
+    const val = r.campo === 'pvpr' ? d.pvpr : d.pvl;
+    if (val == null) return; // sin precio: mejor el impreso que un hueco
+    add('etq-tapa', x, y, w, h, r.color_fondo || '#fff');
+    const p = add('etq-pildora', x, y, w * 1.4, h);
+    const s = document.createElement('span');
+    s.textContent = (r.campo === 'pvpr' ? 'PVPR ' : 'PVL ') + _etqEur(val);
+    s.style.fontSize = px(E.tam_pildora * 0.78);
+    p.appendChild(s);
+  });
+  // 2) BLOQUES completos (CN, PVL, PVPR, oferta, IVA) con sus tapas.
+  (E.bloques || []).forEach(b => {
+    (Array.isArray(b.tapar) ? b.tapar : []).forEach(t => add('etq-tapa', t.x, t.y, t.ancho, t.alto, t.color || '#fff'));
+    const d = D[b.product_id];
+    const div = add('etq-bloque', b.x, b.y, b.ancho, b.alto);
+    div.style.fontSize = px(b.tam_rel || 1.8);
+    if (!d) { div.textContent = 'Sin artículo enlazado'; return; }
+    if (d.baja) { div.innerHTML = '<span class="etq-oferta">Ya no disponible</span>'; return; }
+    const L = String(b.lineas || 'cn,pvl,pvpr,oferta,iva').split(',');
+    const h = [];
+    L.forEach(k => {
+      if (k === 'nombre' && d.nombre) h.push(`<div class="etq-nombre">${escape(d.nombre)}</div>`);
+      if (k === 'cn') h.push(`<div class="etq-cn">${d.cn ? 'C.N. ' + escape(d.cn) : 'C.N. en alta'}</div>`);
+      if (k === 'pvl' && d.pvl != null) h.push(`<div class="etq-precio">PVL <b>${_etqEur(d.pvl)}</b></div>`);
+      if (k === 'pvpr' && d.pvpr != null) h.push(`<div class="etq-precio">PVPR <b>${_etqEur(d.pvpr)}</b></div>`);
+      if (k === 'oferta' && d.oferta) h.push(`<div class="etq-oferta">OFERTA: ${escape(d.oferta)}</div>`);
+      if (k === 'iva' && d.iva != null) h.push(`<div class="etq-iva">IVA ${String(d.iva).replace('.', ',')} %</div>`);
+    });
+    div.innerHTML = h.join('');
+  });
+  // 3) ARTÍCULOS DE BAJA: banda «Ya no disponible» sobre su zona.
+  (E.zonas_baja || []).forEach(z => {
+    const d = add('etq-baja', z.x, z.y, z.ancho, z.alto);
+    const s = document.createElement('span');
+    s.textContent = 'Ya no disponible';
+    s.style.fontSize = px(2.2);
+    d.appendChild(s);
+  });
+  // 4) PANEL de revisión (solo admin): avisos por artículo y botón «Revisada».
+  if (panel && esAdminReal() && !impersonating) {
+    const filas = Object.keys(D).map(id => ({ id, d: D[id] })).filter(x => x.d.avisos && x.d.avisos.length);
+    const rev = E.revisada_at;
+    panel.innerHTML = `<div class="etq-avisos">
+        <b>🏷️ Etiqueta nueva</b> · catálogo en <b>${E.estado === 'activa' ? 'ACTIVO (la ven todos)' : 'prueba (solo tú)'}</b>
+        · ${(E.pildoras || []).length} precio(s), ${(E.bloques || []).length} bloque(s)
+        <button class="btn btn-pequeno" style="margin-left:8px;background:${rev ? '#dcfce7' : '#fff'}" onclick="marcarEtiquetaRevisada(${_etqSheetId}, ${rev ? 'false' : 'true'})">${rev ? '✅ Revisada (quitar)' : '☑️ Marcar revisada'}</button>
+        ${filas.length ? `<ul>${filas.map(x => `<li><b>${escape(x.d.nombre || ('#' + x.id))}</b>: ${x.d.avisos.map(escape).join(' · ')}</li>`).join('')}</ul>`
+          : '<div class="etq-ok">Sin avisos: todos los datos cuadran.</div>'}
+      </div>`;
+  }
+}
+
+async function marcarEtiquetaRevisada(sheetId, si) {
+  try {
+    const r = await api('/api/sheets/' + sheetId + '/etiqueta-revisada', { method: 'POST', body: { revisada: !!si } });
+    if (_etqNueva && _etqSheetId === sheetId) _etqNueva.revisada_at = r.revisada_at || null;
+    pintarEtiquetaNueva();
+  } catch (e) { alert('No se pudo guardar: ' + e.message); }
+}
 
 // F5 export: descarga un recurso protegido (con token) como archivo. El backend hornea
 // los precios de hoy + ofertas en la imagen/PDF antes de enviarlo.
