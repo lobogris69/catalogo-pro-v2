@@ -10594,7 +10594,8 @@ function _textoEscalones(g: any): string {
   const esc = Array.isArray(g.escalones) ? g.escalones : [];
   const partes = esc.map((e: any) => {
     if (e && e.regalo != null) return `${e.uds}+${e.regalo}`;
-    if (e && e.dto != null) return `${e.uds} uds −${String(e.dto).replace('.', ',')} %`;
+    // Espacios duros: cada escalón («12 uds −12 %») no se parte entre dos líneas.
+    if (e && e.dto != null) return `${e.uds} uds −${String(e.dto).replace('.', ',')} %`;
     return '';
   }).filter(Boolean);
   if (!partes.length) return '';
