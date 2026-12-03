@@ -1702,6 +1702,8 @@ async function initDB(): Promise<void> {
       CREATE INDEX IF NOT EXISTS idx_products_alt1 ON products(codigo_alt_1);
       CREATE INDEX IF NOT EXISTS idx_products_alt2 ON products(codigo_alt_2);
       CREATE INDEX IF NOT EXISTS idx_products_ean ON products(ean);
+      -- v345: como se empareja cada linea con Sage ('cn7' | 'cn' | 'ean'). Ver _tarifaCruzar.
+      ALTER TABLE tarifa_lab_linea ADD COLUMN IF NOT EXISTS cruce VARCHAR(10);
       -- v344 (3-dic-2026): FICHA DE BONIFICACIONES. Los escalados por cantidad NO estan en
       -- Sage: hasta ahora solo vivian dibujados en la lamina. Aqui se registran por grupo.
       -- Reglas de Fernando: por defecto el escalado cuenta las unidades de CADA referencia;
@@ -2082,7 +2084,7 @@ app.get('/api/health', async (_req, res) => {
       // Marca del build: se sube A MANO en cada cambio de BACKEND. Sin esto no hay
       // forma de saber si Railway ya sirve el codigo nuevo (el APP_VERSION del
       // frontend solo delata los cambios de app.js) y se acaba depurando a ciegas.
-      build: 'v344-bonificaciones-3dic',
+      build: 'v345-cruce-cn7-3dic',
       service: 'CatalogPRO v2',
       db_ms: Date.now() - t0,
       uptime_s: Math.round(process.uptime()),
@@ -9660,13 +9662,81 @@ const SQL_TARIFA_LINEAS = `
          END AS estado
     FROM tarifa_lab_linea l
     JOIN tarifa_lab t ON t.id = l.tarifa_id
-    LEFT JOIN LATERAL (
-      SELECT p2.* FROM products p2
-       WHERE p2.tipo = 'sage' AND (
-             (l.cn IS NOT NULL AND l.cn <> '' AND p2.codigo = l.cn)
-          OR (l.ean IS NOT NULL AND l.ean <> '' AND (p2.codigo_alt_1 = l.ean OR p2.codigo_alt_2 = l.ean OR p2.ean = l.ean)))
-       ORDER BY (p2.codigo = l.cn) DESC, p2.activo DESC
-       LIMIT 1) p ON TRUE`;
+    LEFT JOIN products p ON p.id = l.product_id`;
+
+// ----------------------------------------------------------------------------
+// Emparejar cada linea de la tarifa con su articulo de Sage (v345, 3-dic-2026).
+// LECCION (fotos de Edurne, 3-dic): en Sage unos articulos llevan el CN de 6 cifras y
+// OTROS el de 7 (con digito de control). Y algunos codigos de 6 cifras son OTRO articulo
+// (224751 = expositor lip balm; el cepillo curly es 2247512). Cruzar solo por 6 cifras dio
+// avisos falsos a la oficina. Orden: CN de 7 -> CN de 6 (activo y con nombre parecido)
+// -> EAN real -> CN de 6 aunque este de baja. Si el CN de 6 no se parece en nada al nombre
+// de la tarifa, NO se empareja (mejor «no esta en Sage» que un precio de otro articulo).
+// ----------------------------------------------------------------------------
+function cnConControl(cn6: string): string | null {
+  if (!/^\d{6}$/.test(cn6)) return null;
+  const d = ('847000' + cn6).split('').map(Number);
+  const s = d.reduce((a, n, i) => a + n * (i % 2 ? 3 : 1), 0);
+  return cn6 + ((10 - (s % 10)) % 10);
+}
+const _PAL_VACIAS = new Set(['VCS', 'BAJA', 'CREMA', 'PARA', 'CON', 'SIN', 'PACK', 'EXP', 'EXPOSITOR', 'TALLA', 'UNICA']);
+function _palabras(s: string): Set<string> {
+  const t = String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toUpperCase().replace(/[^A-Z0-9]+/g, ' ');
+  // Se compara por las 5 primeras letras: «AMPOLLA»/«AMPOLLAS», «PIRETRINA»/«PIRETRIN».
+  return new Set(t.split(' ').filter(w => w.length >= 4 && !/^\d+(ML|GR|G)?$/.test(w) && !_PAL_VACIAS.has(w)).map(w => w.slice(0, 5)));
+}
+// Mismo articulo si comparten alguna palabra o, si el nombre de Sage es muy distinto
+// («FORTE CREAM CBD» = «EXDOL CANNABIDIOL CONFORT»), si el PVL casi coincide (±10 %).
+function _seParecen(a: string, b: string, pvlA?: any, pvlB?: any): boolean {
+  const A = _palabras(a), B = _palabras(b);
+  for (const w of A) if (B.has(w)) return true;
+  const x = Number(pvlA), y = Number(pvlB);
+  return x > 0 && y > 0 && Math.abs(x - y) <= 0.1 * x;
+}
+async function _tarifaCruzar(db: any, tarifaId: number) {
+  const L = (await db.query(`SELECT id, cn, ean, nombre, pvl FROM tarifa_lab_linea WHERE tarifa_id = $1`, [tarifaId])).rows;
+  const cods = new Set<string>(); const eans = new Set<string>();
+  for (const l of L) {
+    const cn = String(l.cn || '').trim();
+    if (cn) { cods.add(cn); const c7 = cnConControl(cn); if (c7) cods.add(c7); }
+    const e = String(l.ean || '').trim();
+    if (e && !/^0+\d{0,8}$/.test(e)) eans.add(e);
+  }
+  const P = (await db.query(
+    `SELECT id, codigo, nombre, activo, es_baja, codigo_alt_1, codigo_alt_2, ean, precio_pvf_1 FROM products
+      WHERE tipo = 'sage' AND (codigo = ANY($1::text[]) OR codigo_alt_1 = ANY($2::text[])
+                               OR codigo_alt_2 = ANY($2::text[]) OR ean = ANY($2::text[]))`,
+    [Array.from(cods), Array.from(eans)])).rows;
+  const porCod = new Map<string, any>(); const porEan = new Map<string, any>();
+  for (const p of P) {
+    porCod.set(String(p.codigo), p);
+    for (const e of [p.codigo_alt_1, p.codigo_alt_2, p.ean]) {
+      if (e && eans.has(String(e))) { const ya = porEan.get(String(e)); if (!ya || (!ya.activo && p.activo)) porEan.set(String(e), p); }
+    }
+  }
+  const ids: number[] = [], pids: (number | null)[] = [], cruces: (string | null)[] = [];
+  const st: any = { cn7: 0, cn: 0, ean: 0, nada: 0, descartados: [] as string[] };
+  for (const l of L) {
+    const cn = String(l.cn || '').trim();
+    const p7 = cnConControl(cn) ? porCod.get(cnConControl(cn)!) : null;
+    let p6 = cn ? porCod.get(cn) : null;
+    if (p6 && !_seParecen(l.nombre, p6.nombre, l.pvl, p6.precio_pvf_1)) { st.descartados.push(`${cn} «${l.nombre}» ≠ «${p6.nombre}»`); p6 = null; }
+    // El EAN tambien puede estar mal puesto en Sage (el jabon 201322 llevaba el EAN de la crema).
+    let pe = l.ean ? porEan.get(String(l.ean).trim()) : null;
+    if (pe && !_seParecen(l.nombre, pe.nombre, l.pvl, pe.precio_pvf_1)) { st.descartados.push(`EAN ${l.ean} «${l.nombre}» ≠ «${pe.nombre}»`); pe = null; }
+    let p: any = null, c: string | null = null;
+    if (p7) { p = p7; c = 'cn7'; }
+    else if (p6 && p6.activo && !p6.es_baja) { p = p6; c = 'cn'; }
+    else if (pe) { p = pe; c = 'ean'; }
+    else if (p6) { p = p6; c = 'cn'; }
+    ids.push(l.id); pids.push(p ? p.id : null); cruces.push(c);
+    st[c || 'nada']++;
+  }
+  await db.query(
+    `UPDATE tarifa_lab_linea l SET product_id = u.pid, cruce = u.c
+       FROM unnest($1::int[], $2::int[], $3::text[]) AS u(id, pid, c) WHERE l.id = u.id`, [ids, pids, cruces]);
+  return st;
+}
 
 // Cargar una tarifa (lineas ya leidas del Excel). Si ya hay una ACTIVA del mismo proveedor y
 // vigencia, se desactiva: la nueva la sustituye.
@@ -9705,8 +9775,9 @@ app.post('/api/admin/tarifas', verifyToken, requireRealAdmin, async (req: AuthRe
        SELECT $1, * FROM unnest($2::int[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[],
                                 $8::numeric[], $9::numeric[], $10::numeric[], $11::text[], $12::boolean[])`,
       [id, cols.orden, cols.seccion, cols.ref, cols.cn, cols.ean, cols.nombre, cols.pvl, cols.pvpr, cols.iva, cols.boni, cols.nn]);
+    const cruce = await _tarifaCruzar(client, id);
     await client.query('COMMIT');
-    res.json({ success: true, id, lineas: lineas.length });
+    res.json({ success: true, id, lineas: lineas.length, cruce });
   } catch (e) {
     await client.query('ROLLBACK').catch(() => {});
     res.status(500).json({ success: false, error: (e as Error).message });
@@ -9730,6 +9801,15 @@ app.get('/api/admin/tarifas', verifyToken, requireRealAdmin, async (_req: AuthRe
         WHERE t.activa
         GROUP BY t.id ORDER BY t.cargada_at DESC`);
     res.json({ success: true, tarifas: r.rows });
+  } catch (e) { res.status(500).json({ success: false, error: (e as Error).message }); }
+});
+
+// Volver a emparejar una tarifa con Sage (tras dar de alta articulos o corregir el cruce).
+app.post('/api/admin/tarifas/:id/recruzar', verifyToken, requireRealAdmin, async (req: AuthRequest, res: Response) => {
+  try {
+    const id = parseInt(String(req.params.id), 10);
+    if (!id) return res.status(400).json({ success: false, error: 'id no valido' });
+    res.json({ success: true, cruce: await _tarifaCruzar(pool, id) });
   } catch (e) { res.status(500).json({ success: false, error: (e as Error).message }); }
 });
 
@@ -9825,13 +9905,23 @@ app.get('/api/admin/bonificaciones', verifyToken, requireRealAdmin, async (req: 
       `SELECT g.* FROM bonif_grupo g WHERE g.activo AND ($1 = '' OR g.codigo_proveedor = $1)
         ORDER BY g.orden, g.id`, [prov]);
     const ids = g.rows.map(x => x.id);
-    const c = ids.length ? await pool.query(
-      `SELECT b.grupo_id, b.cn, b.sin_bonificacion, b.pedido_minimo,
-              p.nombre, p.precio_pvf_1 AS pvl, p.iva_group, p.activo, p.es_baja
-         FROM bonif_cn b
-         LEFT JOIN LATERAL (SELECT * FROM products p2 WHERE p2.tipo = 'sage' AND p2.codigo = b.cn
-                             ORDER BY p2.activo DESC LIMIT 1) p ON TRUE
-        WHERE b.grupo_id = ANY($1::int[]) ORDER BY b.grupo_id, b.cn`, [ids]) : { rows: [] as any[] };
+    // El CN de la lamina es de 6 cifras, pero en Sage puede estar con el de 7 (con digito de
+    // control) y el de 6 ser OTRO articulo: se busca primero el de 7 (ver _tarifaCruzar).
+    const c: { rows: any[] } = ids.length ? await pool.query(
+      `SELECT b.grupo_id, b.cn, b.sin_bonificacion, b.pedido_minimo FROM bonif_cn b
+        WHERE b.grupo_id = ANY($1::int[]) ORDER BY b.grupo_id, b.cn`, [ids]) : { rows: [] };
+    const buscar = new Set<string>();
+    for (const r of c.rows) { buscar.add(r.cn); const c7 = cnConControl(r.cn); if (c7) buscar.add(c7); }
+    const prods = buscar.size ? (await pool.query(
+      `SELECT DISTINCT ON (codigo) codigo, nombre, precio_pvf_1 AS pvl, iva_group, activo, es_baja FROM products
+        WHERE tipo = 'sage' AND codigo = ANY($1::text[]) ORDER BY codigo, activo DESC`, [Array.from(buscar)])).rows : [];
+    const pc = new Map<string, any>(prods.map((p: any) => [String(p.codigo), p]));
+    for (const r of c.rows) {
+      const c7 = cnConControl(r.cn);
+      const p = (c7 && pc.get(c7)) || pc.get(r.cn) || null;
+      Object.assign(r, { nombre: p?.nombre ?? null, pvl: p?.pvl ?? null, iva_group: p?.iva_group ?? null,
+                         activo: p?.activo ?? null, es_baja: p?.es_baja ?? null, sage_codigo: p?.codigo ?? null });
+    }
     const porGrupo = new Map<number, any[]>();
     for (const r of c.rows) { if (!porGrupo.has(r.grupo_id)) porGrupo.set(r.grupo_id, []); porGrupo.get(r.grupo_id)!.push(r); }
     const provs = await pool.query(
