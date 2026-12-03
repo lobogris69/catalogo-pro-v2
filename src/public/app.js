@@ -5253,7 +5253,11 @@ function pintarEtiquetaNueva() {
     if (bg) d.style.background = bg;
     capa.appendChild(d); return d;
   };
-  const conBloque = new Set((E.bloques || []).filter(b => b.product_id).map(b => Number(b.product_id)));
+  // Si un bloque ya lleva los precios del artículo, sus píldoras solo tapan (sin repetir el precio).
+  // Un bloque solo de C.N. (p. ej. para tapar una errata) deja las píldoras como están.
+  const conBloque = new Set((E.bloques || [])
+    .filter(b => b.product_id && /(^|,)(pvl|pvpr)(,|$)/.test(String(b.lineas || 'cn,pvl,pvpr,oferta,iva')))
+    .map(b => Number(b.product_id)));
   // 1) PÍLDORAS sobre cada precio impreso (tamaño único por lámina = la mediana).
   (E.pildoras || []).forEach(r => {
     const d = D[r.product_id];
@@ -5279,6 +5283,7 @@ function pintarEtiquetaNueva() {
     if (!d) { div.textContent = 'Sin artículo enlazado'; return; }
     if (d.baja) { div.innerHTML = '<span class="etq-oferta">Ya no disponible</span>'; return; }
     const L = String(b.lineas || 'cn,pvl,pvpr,oferta,iva').split(',');
+    if (L.length === 1) div.classList.add('etq-solo'); // una sola línea (p. ej. el C.N.): sin marco
     const h = [];
     L.forEach(k => {
       if (k === 'nombre' && d.nombre) h.push(`<div class="etq-nombre">${escape(d.nombre)}</div>`);
