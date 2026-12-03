@@ -1655,6 +1655,17 @@ async function initDB(): Promise<void> {
       );
       CREATE INDEX IF NOT EXISTS idx_pph_product ON product_price_history(product_id);
       CREATE INDEX IF NOT EXISTS idx_pph_date ON product_price_history(changed_at DESC);
+      -- v341 (3-dic-2026): REGISTRO DE CAMBIOS DE PRECIO DE SAGE. La sincronizacion pisaba
+      -- los precios sin guardar que cambio: la oficina mete la tarifa nueva y nadie se entera.
+      -- Ahora cada sync compara precio a precio y deja aqui los cambios (origen 'sage').
+      ALTER TABLE product_price_history ADD COLUMN IF NOT EXISTS batch_id VARCHAR(100);
+      CREATE INDEX IF NOT EXISTS idx_pph_origen ON product_price_history(origen, changed_at DESC);
+      -- Nombre legible de cada proveedor de Sage (en products solo llega el numero).
+      CREATE TABLE IF NOT EXISTS proveedor_alias (
+        codigo_proveedor VARCHAR(50) PRIMARY KEY,
+        nombre           VARCHAR(120) NOT NULL,
+        updated_at       TIMESTAMP DEFAULT NOW()
+      );
 
       -- ====================================================================
       -- AULA DE FORMACIÓN
@@ -2004,7 +2015,7 @@ app.get('/api/health', async (_req, res) => {
       // Marca del build: se sube A MANO en cada cambio de BACKEND. Sin esto no hay
       // forma de saber si Railway ya sirve el codigo nuevo (el APP_VERSION del
       // frontend solo delata los cambios de app.js) y se acaba depurando a ciegas.
-      build: 'v340-cliente-compartido-30nov',
+      build: 'v341-cambios-precio-3dic',
       service: 'CatalogPRO v2',
       db_ms: Date.now() - t0,
       uptime_s: Math.round(process.uptime()),
@@ -9326,6 +9337,15 @@ app.post('/api/sync/sage/products', async (req: Request, res: Response) => {
   }
   const contadores = { recibidos: productos.length, actualizados: 0, nuevos: 0, sin_cambios: 0, marcados_inactivos: 0 };
   const codigosVistos: string[] = [];
+  // REGISTRO DE CAMBIOS (v341): foto de los precios ANTES de pisarlos, para guardar
+  // que articulos ha cambiado la oficina en Sage (PVL = precio_pvf_1, PVPR = precio_pvpr_1).
+  const cambiosPrecio: { id: number; pvpOld: number | null; pvpNew: number | null; pvfOld: number | null; pvfNew: number | null }[] = [];
+  const _r2 = (v: any): number | null => (v == null || v === '' || !Number.isFinite(Number(v))) ? null : Math.round(Number(v) * 100) / 100;
+  let preciosAntes = new Map<string, any>();
+  try {
+    const ant = await pool.query(`SELECT codigo, precio_pvf_1, precio_pvpr_1 FROM products WHERE tipo = 'sage'`);
+    preciosAntes = new Map(ant.rows.map((x: any) => [x.codigo, x]));
+  } catch (e: any) { console.warn('[sync products] foto de precios fallo:', e.message); }
   try {
     for (const p of productos) {
       const codigo = String(p.codigo_sage || p.codigo || '').trim();
@@ -9382,7 +9402,7 @@ app.post('/api/sync/sage/products', async (req: Request, res: Response) => {
            fecha_alta_sage = COALESCE(EXCLUDED.fecha_alta_sage, products.fecha_alta_sage),
            synced_from_sage_at = NOW(),
            updated_at = NOW()
-         RETURNING (xmax = 0) AS was_insert`,
+         RETURNING (xmax = 0) AS was_insert, id`,
         // precio_pvf_1/2/3 y precio_pvf ($4,$5,$6 y precio_pvf=$4 en el SQL) = PVL (unico).
         [codigo, nombre, p.codigo_alt_1 || null,
          pvl,
@@ -9400,7 +9420,27 @@ app.post('/api/sync/sage/products', async (req: Request, res: Response) => {
          p.fecha_alta || null]
       );
       if (r.rows[0]?.was_insert) contadores.nuevos++;
-      else contadores.actualizados++;
+      else {
+        contadores.actualizados++;
+        const prev = preciosAntes.get(codigo);
+        if (prev) {
+          const pvfOld = _r2(prev.precio_pvf_1), pvfNew = _r2(pvl);
+          const pvpOld = _r2(prev.precio_pvpr_1), pvpNew = _r2(p.precio_venta_iva_1);
+          if (pvfOld !== pvfNew || pvpOld !== pvpNew) cambiosPrecio.push({ id: r.rows[0].id, pvpOld, pvpNew, pvfOld, pvfNew });
+        }
+      }
+    }
+    // Guardar los cambios de precio. Best-effort: si falla, la sincronizacion sigue igual.
+    if (cambiosPrecio.length) {
+      try {
+        await pool.query(
+          `INSERT INTO product_price_history (product_id, precio_pvp_old, precio_pvp_new, precio_pvf_old, precio_pvf_new, origen, batch_id)
+           SELECT u.a, u.b, u.c, u.d, u.e, 'sage', $6
+             FROM unnest($1::int[], $2::numeric[], $3::numeric[], $4::numeric[], $5::numeric[]) AS u(a, b, c, d, e)`,
+          [cambiosPrecio.map(c => c.id), cambiosPrecio.map(c => c.pvpOld), cambiosPrecio.map(c => c.pvpNew),
+           cambiosPrecio.map(c => c.pvfOld), cambiosPrecio.map(c => c.pvfNew), batchId]);
+        avisarCambiosPreciosTelegram(cambiosPrecio.map(c => c.id), batchId).catch(() => {});
+      } catch (e: any) { console.warn('[sync products] registro de cambios de precio fallo:', e.message); }
     }
     // Marcar inactivos los que NO vinieron (solo dentro de tipo='sage')
     if (codigosVistos.length > 0) {
@@ -9420,6 +9460,106 @@ app.post('/api/sync/sage/products', async (req: Request, res: Response) => {
     await registrarBatchSync('products', batchId, generatedAt, contadores, duracion, e.message);
     res.status(500).json({ success: false, error: e.message, ...contadores });
   }
+});
+
+// ============================================================================
+// REGISTRO DE CAMBIOS DE PRECIO DE SAGE (v341, 3-dic-2026)
+// Fernando: «seguro que se le olvida comentármelo». Cada sync de productos guarda en
+// product_price_history (origen 'sage') los articulos cuyo PVL o PVPR ha cambiado; aqui
+// se resume por proveedor/laboratorio y se avisa por Telegram.
+// ============================================================================
+
+// Nombre del proveedor: el que puso Fernando (proveedor_alias) o, si no, una pista sacada
+// de la primera palabra mas repetida en los nombres de sus articulos (ESSITY, VCS...).
+const SQL_NOMBRE_PROVEEDOR = (col: string) => `COALESCE(
+  (SELECT pa.nombre FROM proveedor_alias pa WHERE pa.codigo_proveedor = ${col}),
+  (SELECT split_part(p2.nombre, ' ', 1) FROM products p2
+    WHERE p2.codigo_proveedor = ${col} AND p2.tipo = 'sage' AND p2.activo
+    GROUP BY 1 ORDER BY COUNT(*) DESC LIMIT 1))`;
+
+async function avisarCambiosPreciosTelegram(ids: number[], batchId: string | null): Promise<void> {
+  if (!ids.length) return;
+  const r = await pool.query(
+    `SELECT p.codigo_proveedor, ${SQL_NOMBRE_PROVEEDOR('p.codigo_proveedor')} AS nombre, COUNT(*)::int AS n,
+            ROUND(AVG(CASE WHEN h.precio_pvf_old > 0 AND h.precio_pvf_new > 0
+                           THEN (h.precio_pvf_new / h.precio_pvf_old - 1) * 100 END)::numeric, 1) AS var_pvl
+       FROM product_price_history h JOIN products p ON p.id = h.product_id
+      WHERE h.origen = 'sage' AND h.product_id = ANY($1::int[]) AND h.batch_id IS NOT DISTINCT FROM $2
+      GROUP BY p.codigo_proveedor ORDER BY n DESC`, [ids, batchId]);
+  const limpio = (s: any) => String(s || '').replace(/[*_`\[\]]/g, '');
+  const lineas = r.rows.slice(0, 12).map((x: any) =>
+    `• ${limpio(x.nombre) || 'Proveedor'} (${limpio(x.codigo_proveedor)}): ${x.n} art.` +
+    (x.var_pvl != null ? `, PVL ${Number(x.var_pvl) > 0 ? '+' : ''}${String(x.var_pvl).replace('.', ',')} % de media` : ''));
+  if (r.rows.length > 12) lineas.push(`… y ${r.rows.length - 12} proveedores más`);
+  await enviarTelegramUso(`💶 *Sage ha cambiado precios* de ${ids.length} artículos:\n${lineas.join('\n')}\n\nDetalle en CatalogPRO → Catálogo → Cambios de precio.`);
+}
+
+// Resumen por proveedor: los que han cambiado en el periodo y los del catalogo vigente que no.
+app.get('/api/admin/cambios-precios', verifyToken, requireRealAdmin, async (req: AuthRequest, res: Response) => {
+  try {
+    const dias = Math.max(1, Math.min(730, parseInt(String(req.query.dias || '90'), 10) || 90));
+    const r = await pool.query(
+      `WITH en_catalogo AS (
+         SELECT p.codigo_proveedor, COUNT(DISTINCT p.id)::int AS articulos
+           FROM lamina_recuadro lr
+           JOIN sheets s ON s.id = lr.sheet_id AND s.retirada_at IS NULL
+           JOIN products p ON p.id = lr.product_id
+          WHERE p.tipo = 'sage' AND p.activo AND p.codigo_proveedor IS NOT NULL
+          GROUP BY p.codigo_proveedor),
+       cambios AS (
+         SELECT p.codigo_proveedor, COUNT(DISTINCT h.product_id)::int AS articulos_cambiados,
+                MAX(h.changed_at) AS ultimo_en_periodo,
+                ROUND(AVG(CASE WHEN h.precio_pvf_old > 0 AND h.precio_pvf_new > 0
+                               THEN (h.precio_pvf_new / h.precio_pvf_old - 1) * 100 END)::numeric, 1) AS var_pvl
+           FROM product_price_history h JOIN products p ON p.id = h.product_id
+          WHERE h.origen = 'sage' AND h.changed_at > NOW() - ($1 || ' days')::interval
+          GROUP BY p.codigo_proveedor),
+       ultimo AS (
+         SELECT p.codigo_proveedor, MAX(h.changed_at) AS ultimo_cambio
+           FROM product_price_history h JOIN products p ON p.id = h.product_id
+          WHERE h.origen = 'sage' GROUP BY p.codigo_proveedor)
+       SELECT k.codigo_proveedor, ${SQL_NOMBRE_PROVEEDOR('k.codigo_proveedor')} AS nombre,
+              (SELECT pa.nombre IS NOT NULL FROM proveedor_alias pa WHERE pa.codigo_proveedor = k.codigo_proveedor) AS nombre_puesto,
+              COALESCE(ec.articulos, 0) AS articulos_catalogo,
+              COALESCE(c.articulos_cambiados, 0) AS articulos_cambiados, c.var_pvl, c.ultimo_en_periodo, u.ultimo_cambio
+         FROM (SELECT codigo_proveedor FROM en_catalogo UNION SELECT codigo_proveedor FROM cambios) k
+         LEFT JOIN en_catalogo ec ON ec.codigo_proveedor = k.codigo_proveedor
+         LEFT JOIN cambios c ON c.codigo_proveedor = k.codigo_proveedor
+         LEFT JOIN ultimo u ON u.codigo_proveedor = k.codigo_proveedor
+        ORDER BY c.ultimo_en_periodo DESC NULLS LAST, ec.articulos DESC NULLS LAST`, [String(dias)]);
+    const desde = await pool.query(`SELECT MIN(changed_at) AS desde FROM product_price_history WHERE origen = 'sage'`);
+    res.json({ success: true, dias, registro_desde: desde.rows[0]?.desde || null, proveedores: r.rows });
+  } catch (e) { res.status(500).json({ success: false, error: (e as Error).message }); }
+});
+
+// Detalle de un proveedor: articulo a articulo, precio de antes y de despues.
+app.get('/api/admin/cambios-precios/proveedor/:cod', verifyToken, requireRealAdmin, async (req: AuthRequest, res: Response) => {
+  try {
+    const dias = Math.max(1, Math.min(730, parseInt(String(req.query.dias || '90'), 10) || 90));
+    const r = await pool.query(
+      `SELECT h.id, h.changed_at, h.precio_pvf_old, h.precio_pvf_new, h.precio_pvp_old, h.precio_pvp_new,
+              p.codigo, p.nombre,
+              EXISTS (SELECT 1 FROM lamina_recuadro lr JOIN sheets s ON s.id = lr.sheet_id AND s.retirada_at IS NULL
+                       WHERE lr.product_id = p.id) AS en_catalogo
+         FROM product_price_history h JOIN products p ON p.id = h.product_id
+        WHERE h.origen = 'sage' AND p.codigo_proveedor = $1 AND h.changed_at > NOW() - ($2 || ' days')::interval
+        ORDER BY h.changed_at DESC, p.nombre LIMIT 2000`, [String(req.params.cod), String(dias)]);
+    res.json({ success: true, cambios: r.rows });
+  } catch (e) { res.status(500).json({ success: false, error: (e as Error).message }); }
+});
+
+// Poner nombre a un proveedor (Sage solo manda el numero).
+app.put('/api/admin/proveedores/:cod/nombre', verifyToken, requireRealAdmin, async (req: AuthRequest, res: Response) => {
+  try {
+    const nombre = String(req.body?.nombre || '').trim().slice(0, 120);
+    if (!nombre) {
+      await pool.query(`DELETE FROM proveedor_alias WHERE codigo_proveedor = $1`, [String(req.params.cod)]);
+    } else {
+      await pool.query(`INSERT INTO proveedor_alias (codigo_proveedor, nombre, updated_at) VALUES ($1, $2, NOW())
+        ON CONFLICT (codigo_proveedor) DO UPDATE SET nombre = EXCLUDED.nombre, updated_at = NOW()`, [String(req.params.cod), nombre]);
+    }
+    res.json({ success: true });
+  } catch (e) { res.status(400).json({ success: false, error: (e as Error).message }); }
 });
 
 // ----- POST /api/sync/sage/clients -----

@@ -16,7 +16,7 @@
  * El usuario decide cuándo activar el nuevo SW pulsando el banner.
  * ============================================================================ */
 
-const CACHE_VERSION = 'cpv2-shell-v340-30nov';
+const CACHE_VERSION = 'cpv2-shell-v341-3dic';
 // El nombre de la caché del shell LLEVA la versión: así, al desplegar, se crea una
 // caché nueva (con app.js/styles.css frescos) y `activate` borra las viejas. Antes el
 // nombre era constante ('cpv2-shell') y nunca se purgaba → servía el CSS/JS antiguo
@@ -30,6 +30,7 @@ const SHELL_FILES = [
   '/index.html',
   '/app.js',
   '/inicio.js',
+  '/cambios-precios.js',
   '/estilo.css',
   '/manual.js',   // el manual/ayuda tiene que poder leerse sin cobertura
   '/simple.js',   // modo sencillo: tiene que funcionar sin cobertura como el resto
