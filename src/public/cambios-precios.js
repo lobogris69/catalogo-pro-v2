@@ -11,6 +11,68 @@
 
 let _cpDias = 90;
 let _cpDatos = null;
+let _cpTarifas = [];
+
+// v343: tarifas de laboratorio (Excel que manda el laboratorio, p. ej. VCS 2027).
+// Regla de Fernando: si el artículo está en Sage, manda Sage; la tarifa pone precio a los
+// que no están (bajo encargo) y sirve de control de lo que la oficina ya ha metido.
+const _CP_ESTADOS = {
+  pendiente: { txt: 'Falta meterlo en Sage', color: '#b45309', fondo: '#fef3c7' },
+  cambiado:  { txt: 'Cambiado en Sage (distinto de la tarifa)', color: '#1d4ed8', fondo: '#dbeafe' },
+  igual:     { txt: 'Sage ya tiene el precio de la tarifa', color: '#15803d', fondo: '#dcfce7' },
+  no_sage:   { txt: 'No está en Sage (bajo encargo): precio de la tarifa', color: '#6b7280', fondo: '#f3f4f6' },
+  inactivo:  { txt: 'En Sage, pero de baja o inactivo', color: '#9d174d', fondo: '#fce7f3' },
+};
+
+function _cpBloqueTarifas() {
+  if (!_cpTarifas.length) return '';
+  const chip = (t, est) => t[est] ? `<button class="btn-card-mini" style="background:${_CP_ESTADOS[est].fondo};color:${_CP_ESTADOS[est].color};font-weight:600;border:0;border-radius:8px;padding:3px 8px;cursor:pointer" title="${_CP_ESTADOS[est].txt}" onclick="cpVerTarifa(${t.id}, '${est}')">${t[est]}</button>` : '<span style="color:var(--gris-texto)">0</span>';
+  return `
+    <h3 style="margin:0 0 8px">Tarifas de laboratorio (${_cpTarifas.length}) ${ayuda('Tarifas que manda el laboratorio (por ejemplo VCS 2027). Si el artículo está en Sage, manda el precio de Sage; los que no están en Sage (bajo encargo) usan el de la tarifa. «Falta meterlo en Sage» son los que la oficina todavía no ha actualizado. Pulsa un número para ver los artículos.')}</h3>
+    <div style="overflow-x:auto;margin-bottom:26px"><table class="stats-top-tabla" style="width:100%">
+      <thead><tr><th style="text-align:left">Tarifa</th><th>Artículos</th><th title="${_CP_ESTADOS.pendiente.txt}">Falta en Sage</th><th title="${_CP_ESTADOS.cambiado.txt}">Cambiados</th><th title="${_CP_ESTADOS.igual.txt}">Al día</th><th title="${_CP_ESTADOS.no_sage.txt}">No en Sage</th><th title="${_CP_ESTADOS.inactivo.txt}">De baja</th><th></th></tr></thead>
+      <tbody>${_cpTarifas.map(t => `<tr>
+        <td><b>${escape(t.nombre)}</b><br><span style="color:var(--gris-texto);font-size:12px">${escape(t.proveedor || '')} · cargada el ${escape(_cpFecha(t.cargada_at))}</span></td>
+        <td style="text-align:center">${t.lineas}</td>
+        <td style="text-align:center">${chip(t, 'pendiente')}</td>
+        <td style="text-align:center">${chip(t, 'cambiado')}</td>
+        <td style="text-align:center">${chip(t, 'igual')}</td>
+        <td style="text-align:center">${chip(t, 'no_sage')}</td>
+        <td style="text-align:center">${chip(t, 'inactivo')}</td>
+        <td><button class="btn btn-secondary" style="padding:4px 10px" onclick="cpVerTarifa(${t.id}, '')">Ver todo</button></td>
+      </tr>`).join('')}</tbody></table></div>`;
+}
+
+async function cpVerTarifa(id, estado) {
+  const t = _cpTarifas.find(x => x.id === id) || {};
+  const modal = document.createElement('div');
+  modal.className = 'modal-bg';
+  modal.innerHTML = `<div class="modal-card modal-card-ancho"><div class="modal-header">
+      <h3>${escape(t.nombre || 'Tarifa')}${estado ? ' · ' + escape(_CP_ESTADOS[estado].txt) : ''}</h3>
+      <button class="modal-cerrar" onclick="this.closest('.modal-bg').remove()">×</button></div>
+      <div class="cp-detalle"><div class="loading">Cargando…</div></div></div>`;
+  document.body.appendChild(modal);
+  const $d = modal.querySelector('.cp-detalle');
+  try {
+    const r = await api('/api/admin/tarifas/' + id);
+    const filas = (r.lineas || []).filter(l => !estado || l.estado === estado);
+    $d.innerHTML = `<div style="max-height:62vh;overflow:auto"><table class="stats-top-tabla" style="width:100%">
+      <thead><tr><th style="text-align:left">Artículo</th><th>PVL tarifa</th><th>PVL Sage</th><th>PVPR tarifa</th><th>Bonificación</th><th>Estado</th></tr></thead>
+      <tbody>${filas.map(l => {
+        const e = _CP_ESTADOS[l.estado] || {};
+        return `<tr>
+        <td><b>${escape(l.cn || l.ref_lab || '')}</b> ${escape(l.nombre || '')}<br><span style="color:var(--gris-texto);font-size:11px">${escape(l.seccion || '')}${l.sage_codigo && l.sage_codigo !== l.cn ? ' · en Sage como ' + escape(l.sage_codigo) : ''}</span></td>
+        <td style="text-align:center;white-space:nowrap">${_cpEuro(l.pvl)}</td>
+        <td style="text-align:center;white-space:nowrap">${l.sage_id ? _cpEuro(l.sage_pvl) : '—'}</td>
+        <td style="text-align:center;white-space:nowrap">${_cpEuro(l.pvpr)}</td>
+        <td style="text-align:center">${escape(l.bonificacion || '')}${l.n_mas_n ? ' <span title="Lo mismo + lo mismo: se factura a PVP" style="font-size:11px;background:#ede9fe;color:#5b21b6;border-radius:6px;padding:1px 6px">a PVP</span>' : ''}</td>
+        <td style="text-align:center"><span style="font-size:11px;background:${e.fondo};color:${e.color};border-radius:6px;padding:2px 7px;white-space:nowrap">${escape(e.txt || l.estado)}</span></td></tr>`;
+      }).join('')}</tbody></table></div>
+      <p style="color:var(--gris-texto);font-size:12px;margin-top:8px">${filas.length} artículo${filas.length === 1 ? '' : 's'}.</p>`;
+  } catch (e) {
+    $d.innerHTML = `<div class="error-msg">Error: ${escape(e.message)}</div>`;
+  }
+}
 
 const _cpEuro = v => v == null ? '—' : Number(v).toLocaleString('es-ES', { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' €';
 const _cpFecha = f => f ? new Date(f).toLocaleDateString('es-ES', { day: 'numeric', month: 'short', year: 'numeric' }) : '—';
@@ -27,7 +89,12 @@ async function renderCambiosPrecios() {
   if (!$v) return;
   $v.innerHTML = `<div class="contenedor"><div class="loading">Cargando cambios de precio…</div></div>`;
   try {
-    _cpDatos = await api('/api/admin/cambios-precios?dias=' + _cpDias);
+    const [d, t] = await Promise.all([
+      api('/api/admin/cambios-precios?dias=' + _cpDias),
+      api('/api/admin/tarifas').catch(() => ({ tarifas: [] })),
+    ]);
+    _cpDatos = d;
+    _cpTarifas = t.tarifas || [];
   } catch (e) {
     $v.innerHTML = `<div class="contenedor"><div class="error-msg">Error: ${escape(e.message)}</div></div>`;
     return;
@@ -56,6 +123,8 @@ function pintarCambiosPrecios() {
     <p style="color:var(--gris-texto);margin:0 0 18px">${desde
       ? `Registro activo desde el ${escape(_cpFecha(desde))}.`
       : 'El registro acaba de ponerse en marcha: aparecerán aquí los cambios a partir de la próxima vez que la oficina modifique precios en Sage.'}</p>
+
+    ${_cpBloqueTarifas()}
 
     <h3 style="margin:0 0 8px">Han cambiado precios (${cambiados.length})</h3>
     ${cambiados.length ? `

@@ -1666,6 +1666,42 @@ async function initDB(): Promise<void> {
         nombre           VARCHAR(120) NOT NULL,
         updated_at       TIMESTAMP DEFAULT NOW()
       );
+      -- v343 (3-dic-2026): TARIFAS DE LABORATORIO. El Excel de tarifa que manda cada
+      -- laboratorio (p. ej. VCS 2027). Sirve para (1) poner precio a los articulos que NO
+      -- estan en Sage (bajo encargo) y (2) controlar que la oficina mete la tarifa en Sage.
+      -- Regla de Fernando: si el articulo esta en Sage, MANDA SAGE. De la tarifa solo se usan
+      -- PVF (=PVL) y PVP (=PVPR); el «PVF con bonificacion» se ignora.
+      CREATE TABLE IF NOT EXISTS tarifa_lab (
+        id               SERIAL PRIMARY KEY,
+        codigo_proveedor VARCHAR(50),
+        nombre           VARCHAR(160) NOT NULL,
+        vigencia         VARCHAR(20),
+        fichero          VARCHAR(255),
+        activa           BOOLEAN DEFAULT TRUE,
+        cargada_at       TIMESTAMP DEFAULT NOW(),
+        cargada_por      VARCHAR(100)
+      );
+      CREATE TABLE IF NOT EXISTS tarifa_lab_linea (
+        id           SERIAL PRIMARY KEY,
+        tarifa_id    INTEGER NOT NULL REFERENCES tarifa_lab(id) ON DELETE CASCADE,
+        orden        INTEGER,
+        seccion      VARCHAR(120),
+        ref_lab      VARCHAR(40),
+        cn           VARCHAR(20),
+        ean          VARCHAR(20),
+        nombre       VARCHAR(255),
+        pvl          NUMERIC(10,2),
+        pvpr         NUMERIC(10,2),
+        iva          NUMERIC(5,2),
+        bonificacion VARCHAR(120),
+        n_mas_n      BOOLEAN DEFAULT FALSE,
+        product_id   INTEGER REFERENCES products(id) ON DELETE SET NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_tll_tarifa ON tarifa_lab_linea(tarifa_id);
+      CREATE INDEX IF NOT EXISTS idx_tll_product ON tarifa_lab_linea(product_id);
+      CREATE INDEX IF NOT EXISTS idx_products_alt1 ON products(codigo_alt_1);
+      CREATE INDEX IF NOT EXISTS idx_products_alt2 ON products(codigo_alt_2);
+      CREATE INDEX IF NOT EXISTS idx_products_ean ON products(ean);
 
       -- ====================================================================
       -- AULA DE FORMACIÓN
@@ -2015,7 +2051,7 @@ app.get('/api/health', async (_req, res) => {
       // Marca del build: se sube A MANO en cada cambio de BACKEND. Sin esto no hay
       // forma de saber si Railway ya sirve el codigo nuevo (el APP_VERSION del
       // frontend solo delata los cambios de app.js) y se acaba depurando a ciegas.
-      build: 'v342-proveedor-sage-3dic',
+      build: 'v343-tarifas-lab-3dic',
       service: 'CatalogPRO v2',
       db_ms: Date.now() - t0,
       uptime_s: Math.round(process.uptime()),
@@ -9565,6 +9601,115 @@ app.put('/api/admin/proveedores/:cod/nombre', verifyToken, requireRealAdmin, asy
     }
     res.json({ success: true });
   } catch (e) { res.status(400).json({ success: false, error: (e as Error).message }); }
+});
+
+// ============================================================================
+// TARIFAS DE LABORATORIO (v343, 3-dic-2026)
+// ----------------------------------------------------------------------------
+// Cada linea se cruza con Sage EN VIVO (por CN = products.codigo o por EAN), asi que si la
+// oficina da de alta un articulo despues de cargar la tarifa, se engancha solo.
+// Estado de cada linea respecto a Sage:
+//   no_sage    -> no esta en Sage: el precio sale de la tarifa (bajo encargo)
+//   inactivo   -> esta en Sage pero de baja / inactivo
+//   igual      -> el PVL de Sage ya es el de la tarifa
+//   cambiado   -> distinto, pero Sage lo ha cambiado DESPUES de cargar la tarifa (la oficina
+//                 ya lo ha tocado; puede estar retocado a proposito por la socia)
+//   pendiente  -> distinto y sin tocar en Sage desde la carga: la oficina aun no lo ha metido
+// ============================================================================
+const SQL_TARIFA_LINEAS = `
+  SELECT l.*, p.id AS sage_id, p.codigo AS sage_codigo, p.activo AS sage_activo, p.es_baja AS sage_baja,
+         p.precio_pvf_1 AS sage_pvl, p.precio_pvpr_1 AS sage_pvpr,
+         CASE
+           WHEN p.id IS NULL THEN 'no_sage'
+           WHEN NOT p.activo OR p.es_baja THEN 'inactivo'
+           WHEN l.pvl IS NOT NULL AND ABS(COALESCE(p.precio_pvf_1, 0) - l.pvl) < 0.015 THEN 'igual'  -- 1 cent de redondeo
+           WHEN EXISTS (SELECT 1 FROM product_price_history h WHERE h.product_id = p.id AND h.origen = 'sage'
+                          AND h.changed_at >= t.cargada_at) THEN 'cambiado'
+           ELSE 'pendiente'
+         END AS estado
+    FROM tarifa_lab_linea l
+    JOIN tarifa_lab t ON t.id = l.tarifa_id
+    LEFT JOIN LATERAL (
+      SELECT p2.* FROM products p2
+       WHERE p2.tipo = 'sage' AND (
+             (l.cn IS NOT NULL AND l.cn <> '' AND p2.codigo = l.cn)
+          OR (l.ean IS NOT NULL AND l.ean <> '' AND (p2.codigo_alt_1 = l.ean OR p2.codigo_alt_2 = l.ean OR p2.ean = l.ean)))
+       ORDER BY (p2.codigo = l.cn) DESC, p2.activo DESC
+       LIMIT 1) p ON TRUE`;
+
+// Cargar una tarifa (lineas ya leidas del Excel). Si ya hay una ACTIVA del mismo proveedor y
+// vigencia, se desactiva: la nueva la sustituye.
+app.post('/api/admin/tarifas', verifyToken, requireRealAdmin, async (req: AuthRequest, res: Response) => {
+  const b = req.body || {};
+  const lineas: any[] = Array.isArray(b.lineas) ? b.lineas : [];
+  if (!String(b.nombre || '').trim() || !lineas.length) {
+    return res.status(400).json({ success: false, error: 'Falta el nombre de la tarifa o las lineas' });
+  }
+  const num = (v: any) => { const n = Number(v); return Number.isFinite(n) && n > 0 ? Math.round(n * 100) / 100 : null; };
+  const txt = (v: any, max: number) => { const s = String(v ?? '').trim(); return s ? s.slice(0, max) : null; };
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    if (b.codigo_proveedor && b.vigencia) {
+      await client.query(`UPDATE tarifa_lab SET activa = FALSE WHERE codigo_proveedor = $1 AND vigencia = $2 AND activa`,
+        [String(b.codigo_proveedor), String(b.vigencia)]);
+    }
+    const t = await client.query(
+      `INSERT INTO tarifa_lab (codigo_proveedor, nombre, vigencia, fichero, cargada_por) VALUES ($1,$2,$3,$4,$5) RETURNING id`,
+      [txt(b.codigo_proveedor, 50), txt(b.nombre, 160), txt(b.vigencia, 20), txt(b.fichero, 255), txt(req.user?.name || req.user?.email || req.user?.id, 100)]);
+    const id = t.rows[0].id;
+    const cols = { orden: [] as any[], seccion: [] as any[], ref: [] as any[], cn: [] as any[], ean: [] as any[], nombre: [] as any[],
+                   pvl: [] as any[], pvpr: [] as any[], iva: [] as any[], boni: [] as any[], nn: [] as any[] };
+    lineas.forEach((l, i) => {
+      const boni = txt(l.bonificacion, 120);
+      // «1+1», «3+3 + TESTER», «6+6+EXPO»: lo mismo + lo mismo -> se factura a PVP (regla de Fernando).
+      const m = boni ? boni.replace(/\s/g, '').match(/^(\d+)\+(\d+)/) : null;
+      cols.orden.push(i + 1); cols.seccion.push(txt(l.seccion, 120)); cols.ref.push(txt(l.ref_lab, 40));
+      cols.cn.push(txt(l.cn, 20)); cols.ean.push(txt(l.ean, 20)); cols.nombre.push(txt(l.nombre, 255));
+      cols.pvl.push(num(l.pvl)); cols.pvpr.push(num(l.pvpr)); cols.iva.push(num(l.iva)); cols.boni.push(boni);
+      cols.nn.push(!!(m && m[1] === m[2]));
+    });
+    await client.query(
+      `INSERT INTO tarifa_lab_linea (tarifa_id, orden, seccion, ref_lab, cn, ean, nombre, pvl, pvpr, iva, bonificacion, n_mas_n)
+       SELECT $1, * FROM unnest($2::int[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[],
+                                $8::numeric[], $9::numeric[], $10::numeric[], $11::text[], $12::boolean[])`,
+      [id, cols.orden, cols.seccion, cols.ref, cols.cn, cols.ean, cols.nombre, cols.pvl, cols.pvpr, cols.iva, cols.boni, cols.nn]);
+    await client.query('COMMIT');
+    res.json({ success: true, id, lineas: lineas.length });
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    res.status(500).json({ success: false, error: (e as Error).message });
+  } finally { client.release(); }
+});
+
+// Lista de tarifas activas con el control: cuantas lineas ya tiene la oficina en Sage.
+app.get('/api/admin/tarifas', verifyToken, requireRealAdmin, async (_req: AuthRequest, res: Response) => {
+  try {
+    const r = await pool.query(
+      `WITH x AS (${SQL_TARIFA_LINEAS} WHERE t.activa)
+       SELECT t.id, t.nombre, t.vigencia, t.fichero, t.cargada_at, t.codigo_proveedor,
+              ${SQL_NOMBRE_PROVEEDOR('t.codigo_proveedor')} AS proveedor,
+              COUNT(x.id)::int AS lineas,
+              COUNT(*) FILTER (WHERE x.estado = 'no_sage')::int   AS no_sage,
+              COUNT(*) FILTER (WHERE x.estado = 'inactivo')::int  AS inactivo,
+              COUNT(*) FILTER (WHERE x.estado = 'igual')::int     AS igual,
+              COUNT(*) FILTER (WHERE x.estado = 'cambiado')::int  AS cambiado,
+              COUNT(*) FILTER (WHERE x.estado = 'pendiente')::int AS pendiente
+         FROM tarifa_lab t LEFT JOIN x ON x.tarifa_id = t.id
+        WHERE t.activa
+        GROUP BY t.id ORDER BY t.cargada_at DESC`);
+    res.json({ success: true, tarifas: r.rows });
+  } catch (e) { res.status(500).json({ success: false, error: (e as Error).message }); }
+});
+
+// Detalle de una tarifa, linea a linea, con el precio de Sage al lado.
+app.get('/api/admin/tarifas/:id', verifyToken, requireRealAdmin, async (req: AuthRequest, res: Response) => {
+  try {
+    const id = parseInt(String(req.params.id), 10);
+    if (!id) return res.status(400).json({ success: false, error: 'id no valido' });
+    const r = await pool.query(`${SQL_TARIFA_LINEAS} WHERE l.tarifa_id = $1 ORDER BY l.orden`, [id]);
+    res.json({ success: true, lineas: r.rows });
+  } catch (e) { res.status(500).json({ success: false, error: (e as Error).message }); }
 });
 
 // ----- POST /api/sync/sage/clients -----
