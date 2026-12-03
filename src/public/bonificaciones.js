@@ -119,7 +119,7 @@ function _bfTarjeta(g) {
         <td>${c.nombre ? escape(c.nombre) : '<span style="color:#b91c1c">no está en Sage</span>'}</td>
         <td style="text-align:center;white-space:nowrap">${_bfEuro(c.pvl)}</td>
         <td style="text-align:center">${c.pedido_minimo ? c.pedido_minimo + ' uds' : '—'}</td>
-        <td style="text-align:center">${c.sin_bonificacion ? etiqueta('Sin bonificación', '#fee2e2', '#991b1b') : 'Sí'}</td>
+        <td style="text-align:center">${c.sin_bonificacion ? etiqueta('Sin bonificación', '#fee2e2', '#991b1b') : ((g.escalones || []).length ? 'Sí' : '—')}</td>
       </tr>`).join('')}</tbody></table></div>
     ${g.notas ? `<div style="margin-top:8px;font-size:13px;color:var(--gris-texto)">📝 ${escape(g.notas)}</div>` : ''}
   </div>`;
