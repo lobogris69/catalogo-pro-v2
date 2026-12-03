@@ -4,7 +4,7 @@
 // Versión visible de la app. IMPORTANTE: subirla a la vez que CACHE_VERSION en
 // sw.js (app.js y sw.js se cachean juntos en el shell del SW, así que esta
 // constante refleja la versión REALMENTE cargada, no la última del servidor).
-const APP_VERSION = 'v346 · 4 dic 2026';
+const APP_VERSION = 'v347 · 4 dic 2026';
 const API = '';
 
 // ============================================================================
@@ -5230,6 +5230,25 @@ function alternarEtiquetaNueva() {
 
 const _etqEur = n => (n == null ? '' : Number(n).toFixed(2).replace('.', ',') + ' €');
 
+// Contenido de un BLOQUE de etiqueta (lo usan el visor y el editor de bloques, así el editor
+// enseña exactamente lo que verá el comercial). d = datos calculados del artículo.
+function _rellenarBloqueEtiqueta(div, b, d) {
+  if (!d) { div.textContent = 'Sin artículo enlazado'; return; }
+  if (d.baja) { div.innerHTML = '<span class="etq-oferta">Ya no disponible</span>'; return; }
+  const L = String(b.lineas || 'cn,pvl,pvpr,oferta,iva').split(',');
+  div.classList.toggle('etq-solo', L.length === 1); // una sola línea (p. ej. el C.N.): sin marco
+  const h = [];
+  L.forEach(k => {
+    if (k === 'nombre' && d.nombre) h.push(`<div class="etq-nombre">${escape(d.nombre)}</div>`);
+    if (k === 'cn') h.push(`<div class="etq-cn">${d.cn ? 'C.N. ' + escape(d.cn) : 'C.N. en alta'}</div>`);
+    if (k === 'pvl' && d.pvl != null) h.push(`<div class="etq-precio">PVL <b>${_etqEur(d.pvl)}</b></div>`);
+    if (k === 'pvpr' && d.pvpr != null) h.push(`<div class="etq-precio">PVPR <b>${_etqEur(d.pvpr)}</b></div>`);
+    if (k === 'oferta' && d.oferta) h.push(`<div class="etq-oferta">OFERTA: ${escape(d.oferta)}</div>`);
+    if (k === 'iva' && d.iva != null) h.push(`<div class="etq-iva">IVA ${String(d.iva).replace('.', ',')} %</div>`);
+  });
+  div.innerHTML = h.join('');
+}
+
 function pintarEtiquetaNueva() {
   const capa = document.getElementById('visor-etiqueta-capa');
   const viejos = document.getElementById('visor-recuadros-capa');
@@ -5278,23 +5297,9 @@ function pintarEtiquetaNueva() {
   // 2) BLOQUES completos (CN, PVL, PVPR, oferta, IVA) con sus tapas.
   (E.bloques || []).forEach(b => {
     (Array.isArray(b.tapar) ? b.tapar : []).forEach(t => add('etq-tapa', t.x, t.y, t.ancho, t.alto, t.color || '#fff'));
-    const d = D[b.product_id];
     const div = add('etq-bloque', b.x, b.y, b.ancho, b.alto);
     div.style.fontSize = px(b.tam_rel || 1.8);
-    if (!d) { div.textContent = 'Sin artículo enlazado'; return; }
-    if (d.baja) { div.innerHTML = '<span class="etq-oferta">Ya no disponible</span>'; return; }
-    const L = String(b.lineas || 'cn,pvl,pvpr,oferta,iva').split(',');
-    if (L.length === 1) div.classList.add('etq-solo'); // una sola línea (p. ej. el C.N.): sin marco
-    const h = [];
-    L.forEach(k => {
-      if (k === 'nombre' && d.nombre) h.push(`<div class="etq-nombre">${escape(d.nombre)}</div>`);
-      if (k === 'cn') h.push(`<div class="etq-cn">${d.cn ? 'C.N. ' + escape(d.cn) : 'C.N. en alta'}</div>`);
-      if (k === 'pvl' && d.pvl != null) h.push(`<div class="etq-precio">PVL <b>${_etqEur(d.pvl)}</b></div>`);
-      if (k === 'pvpr' && d.pvpr != null) h.push(`<div class="etq-precio">PVPR <b>${_etqEur(d.pvpr)}</b></div>`);
-      if (k === 'oferta' && d.oferta) h.push(`<div class="etq-oferta">OFERTA: ${escape(d.oferta)}</div>`);
-      if (k === 'iva' && d.iva != null) h.push(`<div class="etq-iva">IVA ${String(d.iva).replace('.', ',')} %</div>`);
-    });
-    div.innerHTML = h.join('');
+    _rellenarBloqueEtiqueta(div, b, D[b.product_id]);
   });
   // 3) ARTÍCULOS DE BAJA: banda «Ya no disponible» sobre su zona.
   (E.zonas_baja || []).forEach(z => {
@@ -14098,6 +14103,8 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && typeof _zonasEditor === 'object' && _zonasEditor) {
     if (_zonasEditor.modoTabla) { toggleModoTabla(document.getElementById('btn-modo-tabla'), false); }
     else if (_zonasEditor.modoRecuadro) { toggleModoRecuadro(document.getElementById('btn-modo-recuadro')); }
+    else if (_zonasEditor.tapaPara) { _zonasEditor.tapaPara = null; _ayudaModoBloque(); }
+    else if (_zonasEditor.modoBloque) { toggleModoBloque(document.getElementById('btn-modo-bloque'), false); }
   }
 });
 
@@ -17428,6 +17435,7 @@ function toggleModoTabla(btn, forzar) {
     return;
   }
   _zonasEditor.modoTabla = on;
+  if (on && _zonasEditor.modoBloque) toggleModoBloque(null, false);
   if (on && _zonasEditor.modoRecuadro) {          // los dos modos se excluyen
     const bR = document.getElementById('btn-modo-recuadro');
     toggleModoRecuadro(bR);
@@ -17453,6 +17461,7 @@ function toggleModoRecuadro(btn) {
   const on = _zonasEditor.modoRecuadro;
   // Los dos modos se excluyen: al activar dibujar precio, se sale de colocar tabla.
   if (on && _zonasEditor.modoTabla) toggleModoTabla(null, false);
+  if (on && _zonasEditor.modoBloque) toggleModoBloque(null, false);
   if (btn) {
     btn.style.background = on ? '#7c3aed' : '#f3e8ff';
     btn.style.color = on ? '#fff' : '#7c3aed';
@@ -18001,6 +18010,295 @@ async function renderRecuadrosEnLienzo(sheetId) {
   });
 }
 
+// ============================================================================
+// v347 EDITOR DE BLOQUES DE ETIQUETA (etiqueta nueva, Fernando 4-dic-2026).
+// Modo «🏷️ Bloques de etiqueta»: arrastrar = bloque nuevo; el bloque enseña la vista
+// previa REAL (mismos datos que verá el comercial). Se mueve y se estira; al pulsarlo se
+// elige artículo, líneas y tamaño, y se dibujan TAPAS (rectángulos del color del fondo,
+// muestreado de la propia imagen) para ocultar lo impreso que sobre: C.N. viejo, precios…
+// ============================================================================
+const _ETQ_LINEAS = [['nombre', 'Nombre'], ['cn', 'C.N.'], ['pvl', 'PVL'], ['pvpr', 'PVPR'], ['oferta', 'Oferta'], ['iva', 'IVA']];
+
+function _ayudaModoBloque() {
+  const ay = document.getElementById('zonas-ayuda');
+  if (!ay || !_zonasEditor.modoBloque) return;
+  ay.innerHTML = _zonasEditor.tapaPara
+    ? '🩹 <b>DIBUJA LA TAPA:</b> arrastra una caja sobre lo impreso que quieras ocultar (C.N. viejo, precio viejo, oferta…). Se pinta del color del fondo. <b>ESC</b> para no dibujarla.'
+    : '🏷️ <b>MODO BLOQUES DE ETIQUETA:</b> arrastra una caja donde va la etiqueta (normalmente encima del bloque de precios impreso). <b>Pulsa</b> un bloque para elegir artículo, líneas, tamaño de letra y tapas; arrástralo para moverlo y estíralo por las esquinas. Lo que ves es lo que verá el comercial. Para salir: el botón otra vez o <b>ESC</b>.';
+}
+
+function toggleModoBloque(btn, forzar) {
+  const on = typeof forzar === 'boolean' ? forzar : !_zonasEditor.modoBloque;
+  _zonasEditor.modoBloque = on;
+  _zonasEditor.tapaPara = null;
+  if (on && _zonasEditor.modoRecuadro) toggleModoRecuadro(document.getElementById('btn-modo-recuadro'));
+  if (on && _zonasEditor.modoTabla) toggleModoTabla(null, false);
+  const b = btn || document.getElementById('btn-modo-bloque');
+  if (b) {
+    b.style.background = on ? '#cc007a' : '#fce7f3';
+    b.style.color = on ? '#fff' : '#9d174d';
+    b.textContent = on ? '🏷️ Dibujando bloques… (pulsa para salir)' : '🏷️ Bloques de etiqueta';
+  }
+  const wrap = document.getElementById('zonas-lienzo-wrap');
+  if (wrap) { wrap.classList.toggle('modo-bloque', on); wrap.style.cursor = on ? 'cell' : 'crosshair'; }
+  const ay = document.getElementById('zonas-ayuda');
+  if (on) _ayudaModoBloque();
+  else if (ay) ay.innerHTML = '✏️ <b>Arrastra</b> sobre la lámina para dibujar un rectángulo. Luego asígnale un producto en el panel derecho.';
+  if (on) renderBloquesEnLienzo(); else { const c = document.getElementById('zonas-etiquetas-capa'); if (c) c.innerHTML = ''; }
+}
+
+// Carga bloques + datos calculados (la misma ruta que el visor) y los pinta en el lienzo.
+async function renderBloquesEnLienzo(recargar = true) {
+  const sheetId = _zonasEditor.sheetId;
+  if (recargar || !_zonasEditor.etq) {
+    try { _zonasEditor.etq = await api('/api/sheets/' + sheetId + '/etiqueta-nueva'); }
+    catch (e) { _zonasEditor.etq = { bloques: [], datos: {} }; }
+  }
+  const capa = document.getElementById('zonas-etiquetas-capa');
+  const wrap = document.getElementById('zonas-lienzo-wrap');
+  if (!capa || !wrap || !_zonasEditor.modoBloque || _zonasEditor.sheetId !== sheetId) return;
+  capa.innerHTML = '';
+  const E = _zonasEditor.etq || {}, D = E.datos || {};
+  const anchoPx = wrap.clientWidth;
+  (E.bloques || []).forEach(b => {
+    // Tapas del bloque (se ven y se pueden mover, estirar o quitar).
+    (Array.isArray(b.tapar) ? b.tapar : []).forEach((t, i) => {
+      const td = document.createElement('div');
+      td.className = 'zona-tapa-ov';
+      td.style.left = t.x + '%'; td.style.top = t.y + '%'; td.style.width = t.ancho + '%'; td.style.height = t.alto + '%';
+      td.style.background = t.color || '#fff';
+      td.title = 'Tapa del bloque · arrastra para mover, esquinas para estirar';
+      const x = document.createElement('button'); x.type = 'button'; x.textContent = '✕'; x.className = 'zona-recuadro-del'; x.title = 'Quitar esta tapa';
+      x.onclick = async (ev) => { ev.stopPropagation(); const arr = b.tapar.filter((_, j) => j !== i); await _guardarBloque(b, { tapar: arr }); };
+      td.appendChild(x);
+      ['nw', 'se'].forEach(pos => { const a = document.createElement('div'); a.className = 'zona-recuadro-asa ' + pos; td.appendChild(a); });
+      _hacerCajaArrastrable(td, t, async (nuevo) => { const arr = b.tapar.map((u, j) => j === i ? { ...u, ...nuevo } : u); await _guardarBloque(b, { tapar: arr }); }, null);
+      capa.appendChild(td);
+    });
+    const ov = document.createElement('div');
+    ov.className = 'zona-bloque-ov';
+    ov.style.left = b.x + '%'; ov.style.top = b.y + '%'; ov.style.width = b.ancho + '%'; ov.style.height = b.alto + '%';
+    const prev = document.createElement('div');
+    prev.className = 'etq-bloque zona-bloque-prev';
+    prev.style.fontSize = ((b.tam_rel || 1.8) * anchoPx / 100).toFixed(1) + 'px';
+    _rellenarBloqueEtiqueta(prev, b, D[b.product_id]);
+    ov.appendChild(prev);
+    ['nw', 'se'].forEach(pos => { const a = document.createElement('div'); a.className = 'zona-recuadro-asa ' + pos; ov.appendChild(a); });
+    _hacerCajaArrastrable(ov, b, (nuevo) => _guardarBloque(b, nuevo), () => abrirFichaBloque(b));
+    capa.appendChild(ov);
+  });
+}
+
+async function _guardarBloque(b, cambios) {
+  try {
+    const r = await api('/api/etiquetas/' + b.id, { method: 'PUT', body: cambios });
+    Object.assign(b, r.bloque || cambios);
+  } catch (e) { alert('No se pudo guardar el bloque: ' + e.message); }
+  renderBloquesEnLienzo(false);
+}
+
+// Mover / estirar una caja del lienzo (bloque o tapa). onSave({x,y} | {ancho,alto}); onClick sin arrastre.
+function _hacerCajaArrastrable(d, obj, onSave, onClick) {
+  const wrap = document.getElementById('zonas-lienzo-wrap');
+  if (!wrap) return;
+  let st = null;
+  const rel = (e) => {
+    const r = wrap.getBoundingClientRect();
+    const cx = (e.touches ? e.touches[0].clientX : e.clientX) - r.left;
+    const cy = (e.touches ? e.touches[0].clientY : e.clientY) - r.top;
+    return { x: cx / r.width * 100, y: cy / r.height * 100 };
+  };
+  const move = (e) => {
+    if (!st) return;
+    e.preventDefault();
+    const p = rel(e); const dx = p.x - st.px, dy = p.y - st.py;
+    if (st.modo === 'mover') {
+      st.nx = Math.max(0, Math.min(100 - st.w0, st.x0 + dx)); st.ny = Math.max(0, Math.min(100 - st.h0, st.y0 + dy));
+      d.style.left = st.nx + '%'; d.style.top = st.ny + '%';
+    } else if (st.modo === 'se') {
+      st.nw = Math.max(0.5, Math.min(100 - st.x0, st.w0 + dx)); st.nh = Math.max(0.4, Math.min(100 - st.y0, st.h0 + dy));
+      d.style.width = st.nw + '%'; d.style.height = st.nh + '%';
+    } else {
+      st.nx = Math.max(0, Math.min(st.x0 + st.w0 - 0.5, st.x0 + dx)); st.ny = Math.max(0, Math.min(st.y0 + st.h0 - 0.4, st.y0 + dy));
+      st.nw = st.w0 + (st.x0 - st.nx); st.nh = st.h0 + (st.y0 - st.ny);
+      d.style.left = st.nx + '%'; d.style.top = st.ny + '%'; d.style.width = st.nw + '%'; d.style.height = st.nh + '%';
+    }
+  };
+  const up = async () => {
+    document.removeEventListener('mousemove', move); document.removeEventListener('mouseup', up);
+    document.removeEventListener('touchmove', move); document.removeEventListener('touchend', up);
+    if (!st) return;
+    const s = st; st = null;
+    const movido = s.nx != null && (Math.abs(s.nx - s.x0) > 0.05 || Math.abs(s.ny - s.y0) > 0.05);
+    const estirado = s.nw != null && (Math.abs(s.nw - s.w0) > 0.05 || Math.abs(s.nh - s.h0) > 0.05);
+    if (!movido && !estirado) { if (s.modo === 'mover' && onClick) onClick(); return; }
+    const nuevo = {};
+    if (s.nx != null) { nuevo.x = +s.nx.toFixed(3); nuevo.y = +s.ny.toFixed(3); }
+    if (s.nw != null) { nuevo.ancho = +s.nw.toFixed(3); nuevo.alto = +s.nh.toFixed(3); }
+    await onSave(nuevo);
+  };
+  const down = (e) => {
+    if (e.target.tagName === 'BUTTON') return;
+    if (e.button != null && e.button !== 0) return;
+    const cl = e.target.classList;
+    const modo = cl && cl.contains('zona-recuadro-asa') ? (cl.contains('se') ? 'se' : 'nw') : 'mover';
+    e.preventDefault(); e.stopPropagation();
+    const p = rel(e);
+    st = { modo, px: p.x, py: p.y, x0: obj.x, y0: obj.y, w0: obj.ancho, h0: obj.alto, nx: null, ny: null, nw: null, nh: null };
+    document.addEventListener('mousemove', move); document.addEventListener('mouseup', up);
+    document.addEventListener('touchmove', move, { passive: false }); document.addEventListener('touchend', up);
+  };
+  d.addEventListener('mousedown', down);
+  d.addEventListener('touchstart', down, { passive: false });
+}
+
+// Color del fondo alrededor de una caja (borde exterior), leído de la propia imagen: la tapa
+// queda del color de la lámina. Si la imagen no se deja leer, blanco.
+function _colorFondoCaja(x, y, w, h) {
+  try {
+    const img = document.getElementById('zonas-lienzo-img');
+    const W = img.naturalWidth, H = img.naturalHeight;
+    if (!_zonasEditor._canvasLam || _zonasEditor._canvasLam.src !== img.src) {
+      const c = document.createElement('canvas'); c.width = W; c.height = H;
+      c.getContext('2d').drawImage(img, 0, 0);
+      _zonasEditor._canvasLam = { src: img.src, ctx: c.getContext('2d') };
+    }
+    const g = _zonasEditor._canvasLam.ctx;
+    const pts = [];
+    const m = 0.4; // un pelín por fuera de la caja
+    for (let i = 0; i <= 10; i++) {
+      const fx = x + w * i / 10, fy = y + h * i / 10;
+      pts.push([fx, y - m], [fx, y + h + m], [x - m, fy], [x + w + m, fy]);
+    }
+    const cols = pts.map(([px, py]) => {
+      const d = g.getImageData(Math.max(0, Math.min(W - 1, Math.round(px * W / 100))), Math.max(0, Math.min(H - 1, Math.round(py * H / 100))), 1, 1).data;
+      return [d[0], d[1], d[2]];
+    });
+    const med = k => { const a = cols.map(c => c[k]).sort((p, q) => p - q); return a[Math.floor(a.length / 2)]; };
+    return '#' + [med(0), med(1), med(2)].map(v => v.toString(16).padStart(2, '0')).join('');
+  } catch (e) { return '#ffffff'; }
+}
+
+// Tamaño de letra inicial para que las líneas quepan en la caja (luego se afina con A− / A+).
+function _tamInicialBloque(w, h, nLineas) {
+  const img = document.getElementById('zonas-lienzo-img');
+  const ratio = img && img.naturalWidth ? img.naturalHeight / img.naturalWidth : 1.4;
+  const altoEnAncho = h * ratio; // alto de la caja medido en % del ANCHO (como tam_rel)
+  const porAlto = altoEnAncho / (nLineas * 1.25 + 0.8);
+  const porAncho = w / 13; // ~22 caracteres por línea
+  return Math.max(0.8, Math.min(4, +Math.min(porAlto, porAncho).toFixed(2)));
+}
+
+// Artículos de la lámina para elegir: los de las zonas (con su nombre calculado).
+async function _productosLaminaEditor() {
+  if (!_zonasEditor.etq) await renderBloquesEnLienzo(true);
+  const D = (_zonasEditor.etq && _zonasEditor.etq.datos) || {};
+  const ids = Array.from(new Set((_zonasEditor.zonas || []).filter(z => z.product_id).map(z => Number(z.product_id))));
+  return ids.map(id => ({ id, nombre: (D[id] && D[id].nombre) || ('Artículo #' + id) }));
+}
+
+async function crearBloqueDibujado(x, y, w, h) {
+  // Artículo por defecto: el de la zona que contiene el centro de la caja.
+  const cx = x + w / 2, cy = y + h / 2;
+  const zona = (_zonasEditor.zonas || []).find(z => z.product_id && cx >= z.x && cx <= z.x + z.ancho && cy >= z.y && cy <= z.y + z.alto);
+  const prods = await _productosLaminaEditor();
+  if (!prods.length) { alert('Esta lámina no tiene zonas con artículo. Primero asigna el artículo a su zona (fuera del modo bloques) y luego dibuja la etiqueta.'); return; }
+  const pid = await _elegirArticuloBloque(prods, zona ? Number(zona.product_id) : prods[0].id);
+  if (!pid) return;
+  const lineas = 'cn,pvl,pvpr,oferta,iva';
+  try {
+    await api('/api/sheets/' + _zonasEditor.sheetId + '/etiquetas', {
+      method: 'POST', body: { product_id: pid, x, y, ancho: w, alto: h, lineas, tam_rel: _tamInicialBloque(w, h, 5) }
+    });
+    mostrarNotificacionOnline('🏷️ Bloque creado · púlsalo para ajustarlo', '#cc007a');
+  } catch (e) { alert('No se pudo crear el bloque: ' + e.message); }
+  renderBloquesEnLienzo(true);
+}
+
+function _elegirArticuloBloque(prods, porDefecto) {
+  return new Promise(resolve => {
+    const m = document.createElement('div');
+    m.className = 'modal-bg';
+    m.style.zIndex = 100000;
+    m.innerHTML = `<div class="modal-card" style="max-width:420px">
+        <div style="font-weight:800;margin-bottom:8px">🏷️ ¿De qué artículo es esta etiqueta?</div>
+        <select id="etq-sel-art" style="width:100%;padding:8px;font-size:14px">${prods.map(p => `<option value="${p.id}" ${p.id === porDefecto ? 'selected' : ''}>${escape(p.nombre)}</option>`).join('')}</select>
+        <div style="font-size:12px;color:var(--gris-texto);margin-top:6px">Salen los artículos de las zonas de esta lámina. Viene marcado el de la zona donde has dibujado.</div>
+        <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px">
+          <button class="btn btn-secondary" id="etq-sel-no">Cancelar</button>
+          <button class="btn btn-primary" id="etq-sel-si">Crear bloque</button>
+        </div></div>`;
+    document.body.appendChild(m);
+    const fin = v => { m.remove(); resolve(v); };
+    m.querySelector('#etq-sel-no').onclick = () => fin(null);
+    m.querySelector('#etq-sel-si').onclick = () => fin(Number(m.querySelector('#etq-sel-art').value) || null);
+  });
+}
+
+async function anadirTapaBloque(bloqueId, x, y, w, h) {
+  _zonasEditor.tapaPara = null;
+  _ayudaModoBloque();
+  const b = ((_zonasEditor.etq && _zonasEditor.etq.bloques) || []).find(q => q.id === bloqueId);
+  if (!b) return;
+  const arr = (Array.isArray(b.tapar) ? b.tapar : []).concat([{ x, y, ancho: w, alto: h, color: _colorFondoCaja(x, y, w, h) }]);
+  await _guardarBloque(b, { tapar: arr });
+}
+
+// Ficha del bloque: artículo, líneas, tamaño de letra, tapas y borrar.
+async function abrirFichaBloque(b) {
+  const prods = await _productosLaminaEditor();
+  if (!prods.some(p => p.id === Number(b.product_id)) && b.product_id) prods.unshift({ id: Number(b.product_id), nombre: 'Artículo #' + b.product_id });
+  const D = (_zonasEditor.etq && _zonasEditor.etq.datos) || {};
+  const d = D[b.product_id];
+  const L = String(b.lineas || '').split(',');
+  document.querySelectorAll('.etq-ficha-modal').forEach(x => x.remove());
+  const m = document.createElement('div');
+  m.className = 'modal-bg etq-ficha-modal';
+  m.style.zIndex = 100000;
+  m.innerHTML = `<div class="modal-card" style="max-width:460px">
+      <div style="font-weight:800;margin-bottom:8px">🏷️ Bloque de etiqueta</div>
+      <label style="font-size:13px;font-weight:700">Artículo</label>
+      <select id="etq-f-art" style="width:100%;padding:7px;margin:4px 0 10px">${prods.map(p => `<option value="${p.id}" ${p.id === Number(b.product_id) ? 'selected' : ''}>${escape(p.nombre)}</option>`).join('')}</select>
+      <div style="font-size:13px;font-weight:700;margin-bottom:4px">Qué lleva</div>
+      <div style="display:flex;flex-wrap:wrap;gap:6px 14px;margin-bottom:10px">${_ETQ_LINEAS.map(([k, t]) => `<label style="font-size:14px"><input type="checkbox" class="etq-f-lin" value="${k}" ${L.includes(k) ? 'checked' : ''}> ${t}</label>`).join('')}</div>
+      <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px">
+        <b style="font-size:13px">Letra</b>
+        <button class="btn btn-pequeno" id="etq-f-menos">A−</button>
+        <span id="etq-f-tam">${Number(b.tam_rel || 1.8).toFixed(2)}</span>
+        <button class="btn btn-pequeno" id="etq-f-mas">A+</button>
+      </div>
+      <div style="font-size:13px;margin-bottom:10px">🩹 Tapas: <b>${(b.tapar || []).length}</b>
+        <button class="btn btn-pequeno" id="etq-f-tapa" style="margin-left:6px">➕ Dibujar una tapa</button>
+        <div style="font-size:12px;color:var(--gris-texto);margin-top:3px">Para ocultar lo impreso que sobra fuera del bloque (un C.N. o un precio viejo). Se pinta del color del fondo.</div></div>
+      ${d && d.avisos && d.avisos.length ? `<div class="etq-avisos" style="margin:0 0 10px">${d.avisos.map(escape).join('<br>')}</div>` : ''}
+      <div style="display:flex;gap:8px;justify-content:space-between">
+        <button class="btn" id="etq-f-borrar" style="background:#fee2e2;color:#b91c1c">🗑️ Borrar bloque</button>
+        <button class="btn btn-primary" id="etq-f-cerrar">Listo</button>
+      </div></div>`;
+  document.body.appendChild(m);
+  const q = s => m.querySelector(s);
+  q('#etq-f-art').onchange = async () => { await _guardarBloque(b, { product_id: Number(q('#etq-f-art').value) }); };
+  m.querySelectorAll('.etq-f-lin').forEach(cb => cb.onchange = async () => {
+    const sel = Array.from(m.querySelectorAll('.etq-f-lin')).filter(c => c.checked).map(c => c.value);
+    if (!sel.length) { cb.checked = true; alert('El bloque tiene que llevar al menos una línea.'); return; }
+    await _guardarBloque(b, { lineas: sel.join(',') });
+  });
+  const tam = async (delta) => {
+    const t = Math.max(0.6, Math.min(6, +(Number(b.tam_rel || 1.8) + delta).toFixed(2)));
+    q('#etq-f-tam').textContent = t.toFixed(2);
+    await _guardarBloque(b, { tam_rel: t });
+  };
+  q('#etq-f-menos').onclick = () => tam(-0.1);
+  q('#etq-f-mas').onclick = () => tam(0.1);
+  q('#etq-f-tapa').onclick = () => { m.remove(); _zonasEditor.tapaPara = b.id; _ayudaModoBloque(); };
+  q('#etq-f-borrar').onclick = async () => {
+    if (!confirm('¿Borrar este bloque de etiqueta y sus tapas?')) return;
+    try { await api('/api/etiquetas/' + b.id, { method: 'DELETE' }); } catch (e) { alert(e.message); }
+    m.remove(); renderBloquesEnLienzo(true);
+  };
+  q('#etq-f-cerrar').onclick = () => m.remove();
+}
+
 async function abrirEditorZonas(sheetId, catalogId) {
   // Cerrar el modal de editar lámina
   document.querySelectorAll('.modal-bg').forEach(m => m.remove());
@@ -18010,6 +18308,9 @@ async function abrirEditorZonas(sheetId, catalogId) {
   _zonasEditor.zonaSeleccionadaId = null;
   _zonasEditor.modoRecuadro = false;
   _zonasEditor.modoTabla = false;   // cada lámina empieza sin modos puestos
+  _zonasEditor.modoBloque = false;
+  _zonasEditor.tapaPara = null;
+  _zonasEditor.etq = null;
 
   // Cargar la lámina y sus zonas
   let sheet, zonas;
@@ -18047,6 +18348,7 @@ async function abrirEditorZonas(sheetId, catalogId) {
         <button class="btn" id="btn-detectar-precios-ia" onclick="detectarPreciosConIA(${sheet.id}, this)" style="background:#ede9fe;color:#6d28d9" title="La IA localiza los precios impresos y crea recuadros que los tapan y reescriben con el precio de la BD">🏷️ Detectar precios (IA)</button>
         <button class="btn" onclick="igualarPreciosLamina(${sheet.id}, this)" style="background:#fef3c7;color:#92400e" title="Deja todos los precios de una misma columna del mismo tamaño. Úsalo si ves algún precio más grande o más pequeño que sus vecinos.">⚖️ Igualar tamaños</button>
         <button class="btn" id="btn-modo-recuadro" onclick="toggleModoRecuadro(this)" style="background:#f3e8ff;color:#7c3aed" title="Dibuja a mano una caja SOBRE UN PRECIO impreso de la lámina para taparlo y reescribirlo con el precio de hoy (si la IA lo olvidó o falló)">✏️ Dibujar cuadro de precio</button>
+        <button class="btn" id="btn-modo-bloque" onclick="toggleModoBloque(this)" style="background:#fce7f3;color:#9d174d;font-weight:700" title="Etiqueta nueva: dibuja el bloque con C.N., PVL, PVPR, oferta e IVA (sacados de Sage, la tarifa y la ficha de bonificaciones) y las tapas para lo impreso que sobre">🏷️ Bloques de etiqueta</button>
         <button class="btn" id="btn-borrar-recuadros" onclick="borrarTodosLosRecuadros(${sheet.id}, this)" style="background:#fee2e2;color:#b91c1c" title="Borra de golpe los recuadros de precio de esta lámina (por si la detección con IA no convence y quieres empezar de cero)">🗑️ Borrar precios</button>
         <button class="btn" id="btn-asociar-tabla" onclick="asociarTablaDesdeEditor(${sheet.id}, ${catalogId})" style="background:#e0f2fe;color:#0369a1;font-weight:700" title="Añade una tabla de expositor de la biblioteca. Se pueden poner VARIAS en la misma lámina: púlsalo otra vez por cada una.">➕ Añadir tabla</button>
         <button class="btn" id="btn-modo-tabla" onclick="toggleModoTabla(this)" style="background:#e0f2fe;color:#0369a1" title="Mientras está puesto solo se mueven y ajustan las tablas (y arrastrando sobre un hueco vacío se añade otra): no se crean zonas ni cuadros de precio por descuido">📊 Ajustar tablas</button>
@@ -18072,6 +18374,7 @@ async function abrirEditorZonas(sheetId, catalogId) {
           <div class="zonas-recuadros-capa" id="zonas-recuadros-capa"></div>
           <div class="zonas-tablas-capa" id="zonas-tablas-capa"></div>
           <div class="zonas-capa" id="zonas-capa"></div>
+          <div class="zonas-etiquetas-capa" id="zonas-etiquetas-capa"></div>
         </div>
       </div>
       <div class="zonas-editor-panel" id="zonas-panel">
@@ -18133,6 +18436,8 @@ function aplicarZoomLienzo() {
     if (wrap) { wrap.style.maxWidth = 'none'; wrap.style.width = Math.round(_zonasEditor.baseW * z) + 'px'; }
   }
   if (lbl) lbl.textContent = Math.round(z * 100) + '%';
+  // La letra de los bloques va en px según el ancho en pantalla: al hacer zoom se repinta.
+  if (_zonasEditor.modoBloque) renderBloquesEnLienzo(false);
 }
 function zoomLienzo(delta) {
   const z = Math.max(1, Math.min(5, (_zonasEditor.zoom || 1) + delta));
@@ -18235,6 +18540,8 @@ function montarLienzoZonas() {
   }
 
   function onDown(e) {
+    // Bloques y tapas de etiqueta gestionan su propio arrastre (y su ✕): no dibujar debajo.
+    if (e.target.closest && e.target.closest('.zona-bloque-ov, .zona-tapa-ov')) return;
     // MODO COLOCAR TABLA: no se crean zonas ni cuadros de precio por descuido.
     // Pero arrastrar sobre un hueco vacío SÍ sirve para añadir OTRA tabla ahí:
     // una lámina puede llevar varias (un expositor por bloque de precios).
@@ -18257,7 +18564,7 @@ function montarLienzoZonas() {
     }
     // Si se pulsa sobre una zona existente, no dibujar (se gestiona con su propio click).
     // EXCEPCIÓN: en modo recuadro sí dibujamos encima de la zona (el precio está dentro).
-    if (!_zonasEditor.modoRecuadro && e.target.classList.contains('zona-rect')) return;
+    if (!_zonasEditor.modoRecuadro && !_zonasEditor.modoBloque && e.target.classList.contains('zona-rect')) return;
     e.preventDefault();
     const p = getRel(e);
     _zonasEditor.dibujando = true;
@@ -18306,6 +18613,11 @@ function montarLienzoZonas() {
     if (_zonasEditor.modoRecuadro) {
       if (w < 0.6 || h < 0.4) return;
       return crearRecuadroDibujado(x, y, w, h);
+    }
+    // Modo bloques de etiqueta: la caja es un BLOQUE nuevo o, si se pidió, una TAPA.
+    if (_zonasEditor.modoBloque) {
+      if (w < 0.8 || h < 0.5) return;
+      return _zonasEditor.tapaPara ? anadirTapaBloque(_zonasEditor.tapaPara, x, y, w, h) : crearBloqueDibujado(x, y, w, h);
     }
     // Ignorar rectángulos minúsculos (clicks accidentales)
     if (w < 2 || h < 2) return;
@@ -18399,7 +18711,7 @@ const _dragZona = { activo: false, zonaId: null, tipo: null, inicioX: 0, inicioY
 
 function onZonaMouseDown(e, zona) {
   // En modo recuadro no interactuamos con la zona: dejamos que el lienzo dibuje encima.
-  if (_zonasEditor.modoRecuadro) return;
+  if (_zonasEditor.modoRecuadro || _zonasEditor.modoBloque) return;
   // En modo colocar tabla, las zonas no se tocan (ni se mueven por descuido).
   if (_zonasEditor.modoTabla) return;
   // Click derecho o modificadores: ignorar

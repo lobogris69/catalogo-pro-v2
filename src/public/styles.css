@@ -3800,6 +3800,18 @@ body.con-banner-update .barra-enlace {
      después, así que sin z-index se comía los clics de ✓/✕/F y del arrastre. */
   z-index: 6;
 }
+/* v347 Editor de BLOQUES DE ETIQUETA: solo se ven en su modo; zonas y precios quedan inertes. */
+.zonas-etiquetas-capa { position: absolute; inset: 0; pointer-events: none; z-index: 7; }
+.zonas-lienzo-wrap.modo-bloque { outline: 3px dashed #cc007a; outline-offset: 2px; }
+.zonas-lienzo-wrap.modo-bloque .zona-rect,
+.zonas-lienzo-wrap.modo-bloque .zona-recuadro-ov,
+.zonas-lienzo-wrap.modo-bloque .zona-tabla-ov { pointer-events: none !important; opacity: 0.3; }
+.zona-bloque-ov, .zona-tapa-ov { position: absolute; pointer-events: auto; cursor: move; box-sizing: border-box; }
+.zona-bloque-ov { outline: 2px dashed #cc007a; outline-offset: 1px; }
+.zona-bloque-ov:hover { outline-style: solid; }
+.zona-bloque-prev { position: absolute; inset: 0; pointer-events: none; }
+.zona-tapa-ov { outline: 2px dashed #6b7280; }
+.zona-bloque-ov .zona-recuadro-asa, .zona-tapa-ov .zona-recuadro-asa { border-color: #cc007a; }
 /* Tablas de expositor: hueco arrastrable/redimensionable en el lienzo del editor. */
 .zonas-tablas-capa { position: absolute; inset: 0; pointer-events: none; z-index: 6; }
 .zona-tabla-ov {
