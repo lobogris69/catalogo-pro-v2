@@ -10726,7 +10726,7 @@ app.get('/api/sheets/:sheetId/etiqueta-nueva', verifyToken, async (req: AuthRequ
 });
 
 // POST marcar/desmarcar una lamina como revisada con la etiqueta nueva (admin real).
-app.post('/api/sheets/:sheetId/etiqueta-revisada', verifyToken, requireRealAdmin, async (req: AuthRequest, res: Response) => {
+app.post('/api/sheets/:sheetId/etiqueta-revisada', verifyToken, requireAdmin, async (req: AuthRequest, res: Response) => {
   try {
     const si = req.body?.revisada !== false;
     const r = await pool.query(

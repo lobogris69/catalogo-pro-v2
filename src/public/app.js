@@ -4469,7 +4469,7 @@ function pintarPresentacion(visibles) {
       <div class="visor-export-bar">
         <button class="btn btn-secondary btn-pequeno" onclick="descargarLaminaHoy(${sheet.id})" title="Descarga esta lámina con los precios de hoy y las ofertas ya pintados (para WhatsApp, email...)">📥 Lámina con precios de hoy</button>
         <button class="btn btn-secondary btn-pequeno" onclick="descargarPdfCatalogoHoy(${_visorCatalog ? _visorCatalog.id : 'null'}, this)" title="Genera un PDF de TODO el catálogo con los precios de hoy y las ofertas">📄 PDF del catálogo (hoy)</button>
-        ${esAdminReal() && !impersonating ? `<button class="btn btn-pequeno" id="btn-etq-nueva" onclick="alternarEtiquetaNueva()" style="background:${_etqVerNueva ? '#cc007a' : '#fce7f3'};color:${_etqVerNueva ? '#fff' : '#9d174d'}" title="Versión PARALELA: la lámina con la etiqueta nueva (precios de Sage, CN, oferta e IVA). Los comerciales siguen viendo la de siempre hasta que actives el catálogo.">🏷️ Etiqueta nueva: ${_etqVerNueva ? 'SÍ' : 'NO'}</button>
+        ${esAdminReal() ? `<button class="btn btn-pequeno" id="btn-etq-nueva" onclick="alternarEtiquetaNueva()" style="background:${_etqVerNueva ? '#cc007a' : '#fce7f3'};color:${_etqVerNueva ? '#fff' : '#9d174d'}" title="Versión PARALELA: la lámina con la etiqueta nueva (precios de Sage, CN, oferta e IVA). Los comerciales siguen viendo la de siempre hasta que actives el catálogo.">🏷️ Etiqueta nueva: ${_etqVerNueva ? 'SÍ' : 'NO'}</button>
         ${ayuda('Catálogo paralelo: enseña esta lámina con la etiqueta nueva, sacada de Sage, de la tarifa del laboratorio y de la ficha de bonificaciones. Solo la ves tú. Revisa lámina a lámina y marca «Revisada». Cuando esté todo bien, se activa el catálogo y la verán los comerciales.', 'izq')}` : ''}
       </div>
       <div id="visor-etq-panel"></div>
@@ -5200,7 +5200,8 @@ let _etqSheetId = null;
 function _etqVisible() {
   if (!_etqNueva || !_etqNueva.visible) return false;
   if (_etqNueva.estado === 'activa') return true;
-  return esAdminReal() && !impersonating && _etqVerNueva;
+  // El admin ve el visor con «Ver como…»: ahí también puede encender la versión paralela.
+  return esAdminReal() && _etqVerNueva;
 }
 
 async function cargarEtiquetaNueva(sheetId) {
@@ -5304,7 +5305,7 @@ function pintarEtiquetaNueva() {
     d.appendChild(s);
   });
   // 4) PANEL de revisión (solo admin): avisos por artículo y botón «Revisada».
-  if (panel && esAdminReal() && !impersonating) {
+  if (panel && esAdminReal()) {
     const filas = Object.keys(D).map(id => ({ id, d: D[id] })).filter(x => x.d.avisos && x.d.avisos.length);
     const rev = E.revisada_at;
     panel.innerHTML = `<div class="etq-avisos">
