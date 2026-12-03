@@ -1702,6 +1702,37 @@ async function initDB(): Promise<void> {
       CREATE INDEX IF NOT EXISTS idx_products_alt1 ON products(codigo_alt_1);
       CREATE INDEX IF NOT EXISTS idx_products_alt2 ON products(codigo_alt_2);
       CREATE INDEX IF NOT EXISTS idx_products_ean ON products(ean);
+      -- v344 (3-dic-2026): FICHA DE BONIFICACIONES. Los escalados por cantidad NO estan en
+      -- Sage: hasta ahora solo vivian dibujados en la lamina. Aqui se registran por grupo.
+      -- Reglas de Fernando: por defecto el escalado cuenta las unidades de CADA referencia;
+      -- solo se suman entre referencias si el grupo es 'combinable' (familia de tiritas).
+      -- Un CN puede estar en el grupo «sin bonificacion» (excepciones de la casa). Pedido
+      -- minimo = caja de origen, por CN. Contexto 'suelto' (lamina normal) o 'lote' (expositor).
+      -- escalones JSONB: [{"uds":6,"dto":10}] (descuento %) o [{"uds":1,"regalo":1}] (1+1).
+      CREATE TABLE IF NOT EXISTS bonif_grupo (
+        id               SERIAL PRIMARY KEY,
+        codigo_proveedor VARCHAR(50),
+        nombre           VARCHAR(160) NOT NULL,
+        ambito           VARCHAR(20) DEFAULT 'referencia',
+        contexto         VARCHAR(20) DEFAULT 'suelto',
+        escalones        JSONB DEFAULT '[]'::jsonb,
+        notas            TEXT,
+        lamina_ref       VARCHAR(60),
+        orden            INTEGER DEFAULT 0,
+        activo           BOOLEAN DEFAULT TRUE,
+        revisado_at      TIMESTAMP,
+        revisado_por     VARCHAR(100),
+        updated_at       TIMESTAMP DEFAULT NOW(),
+        updated_por      VARCHAR(100)
+      );
+      CREATE TABLE IF NOT EXISTS bonif_cn (
+        grupo_id         INTEGER NOT NULL REFERENCES bonif_grupo(id) ON DELETE CASCADE,
+        cn               VARCHAR(20) NOT NULL,
+        sin_bonificacion BOOLEAN DEFAULT FALSE,
+        pedido_minimo    INTEGER,
+        PRIMARY KEY (grupo_id, cn)
+      );
+      CREATE INDEX IF NOT EXISTS idx_bonif_cn_cn ON bonif_cn(cn);
 
       -- ====================================================================
       -- AULA DE FORMACIÓN
@@ -2051,7 +2082,7 @@ app.get('/api/health', async (_req, res) => {
       // Marca del build: se sube A MANO en cada cambio de BACKEND. Sin esto no hay
       // forma de saber si Railway ya sirve el codigo nuevo (el APP_VERSION del
       // frontend solo delata los cambios de app.js) y se acaba depurando a ciegas.
-      build: 'v343-tarifas-lab-3dic',
+      build: 'v344-bonificaciones-3dic',
       service: 'CatalogPRO v2',
       db_ms: Date.now() - t0,
       uptime_s: Math.round(process.uptime()),
@@ -9710,6 +9741,135 @@ app.get('/api/admin/tarifas/:id', verifyToken, requireRealAdmin, async (req: Aut
     const r = await pool.query(`${SQL_TARIFA_LINEAS} WHERE l.tarifa_id = $1 ORDER BY l.orden`, [id]);
     res.json({ success: true, lineas: r.rows });
   } catch (e) { res.status(500).json({ success: false, error: (e as Error).message }); }
+});
+
+// ============================================================================
+// FICHA DE BONIFICACIONES (v344, 3-dic-2026) — ver tabla bonif_grupo
+// ============================================================================
+function _bonifLimpiar(b: any) {
+  const ambito = b?.ambito === 'combinable' ? 'combinable' : 'referencia';
+  const contexto = b?.contexto === 'lote' ? 'lote' : 'suelto';
+  const escalones = (Array.isArray(b?.escalones) ? b.escalones : [])
+    .map((e: any) => {
+      const uds = parseInt(e?.uds, 10);
+      if (!(uds > 0)) return null;
+      if (e?.regalo != null && e.regalo !== '') {
+        const regalo = parseInt(e.regalo, 10);
+        return regalo > 0 ? { uds, regalo } : null;
+      }
+      const dto = Number(String(e?.dto ?? '').replace(',', '.'));
+      return dto > 0 && dto < 100 ? { uds, dto: Math.round(dto * 100) / 100 } : null;
+    })
+    .filter(Boolean)
+    .sort((a: any, b2: any) => a.uds - b2.uds);
+  const vistos = new Set<string>();
+  const cns = (Array.isArray(b?.cns) ? b.cns : [])
+    .map((c: any) => ({
+      cn: String(c?.cn ?? '').replace(/\D/g, '').slice(0, 20),
+      sin_bonificacion: !!c?.sin_bonificacion,
+      pedido_minimo: parseInt(c?.pedido_minimo, 10) > 0 ? parseInt(c.pedido_minimo, 10) : null,
+    }))
+    .filter((c: any) => c.cn && !vistos.has(c.cn) && vistos.add(c.cn));
+  return {
+    codigo_proveedor: String(b?.codigo_proveedor ?? '').trim().slice(0, 50) || null,
+    nombre: String(b?.nombre ?? '').trim().slice(0, 160),
+    ambito, contexto, escalones, cns,
+    notas: String(b?.notas ?? '').trim().slice(0, 2000) || null,
+    lamina_ref: String(b?.lamina_ref ?? '').trim().slice(0, 60) || null,
+    orden: parseInt(b?.orden, 10) || 0,
+  };
+}
+
+async function _bonifGuardar(id: number | null, b: any, quien: string) {
+  const g = _bonifLimpiar(b);
+  if (!g.nombre) throw new Error('Falta el nombre del grupo');
+  if (!g.cns.length) throw new Error('El grupo no tiene ningún código nacional');
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    let gid = id;
+    if (gid) {
+      // Al cambiar algo, la revision se pierde: hay que volver a darle el visto bueno.
+      const u = await client.query(
+        `UPDATE bonif_grupo SET codigo_proveedor=$2, nombre=$3, ambito=$4, contexto=$5, escalones=$6::jsonb, notas=$7,
+                lamina_ref=$8, orden=$9, updated_at=NOW(), updated_por=$10, revisado_at=NULL, revisado_por=NULL
+          WHERE id=$1 AND activo RETURNING id`,
+        [gid, g.codigo_proveedor, g.nombre, g.ambito, g.contexto, JSON.stringify(g.escalones), g.notas, g.lamina_ref, g.orden, quien]);
+      if (!u.rowCount) throw new Error('Ese grupo no existe');
+      await client.query(`DELETE FROM bonif_cn WHERE grupo_id=$1`, [gid]);
+    } else {
+      const r = await client.query(
+        `INSERT INTO bonif_grupo (codigo_proveedor, nombre, ambito, contexto, escalones, notas, lamina_ref, orden, updated_por)
+         VALUES ($1,$2,$3,$4,$5::jsonb,$6,$7,$8,$9) RETURNING id`,
+        [g.codigo_proveedor, g.nombre, g.ambito, g.contexto, JSON.stringify(g.escalones), g.notas, g.lamina_ref, g.orden, quien]);
+      gid = r.rows[0].id;
+    }
+    for (const c of g.cns) {
+      await client.query(`INSERT INTO bonif_cn (grupo_id, cn, sin_bonificacion, pedido_minimo) VALUES ($1,$2,$3,$4)`,
+        [gid, c.cn, c.sin_bonificacion, c.pedido_minimo]);
+    }
+    await client.query('COMMIT');
+    return gid;
+  } catch (e) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw e;
+  } finally { client.release(); }
+}
+
+const _quien = (req: AuthRequest) => String(req.user?.name || req.user?.email || req.user?.id || '').slice(0, 100);
+
+app.get('/api/admin/bonificaciones', verifyToken, requireRealAdmin, async (req: AuthRequest, res: Response) => {
+  try {
+    const prov = String(req.query.proveedor || '').trim();
+    const g = await pool.query(
+      `SELECT g.* FROM bonif_grupo g WHERE g.activo AND ($1 = '' OR g.codigo_proveedor = $1)
+        ORDER BY g.orden, g.id`, [prov]);
+    const ids = g.rows.map(x => x.id);
+    const c = ids.length ? await pool.query(
+      `SELECT b.grupo_id, b.cn, b.sin_bonificacion, b.pedido_minimo,
+              p.nombre, p.precio_pvf_1 AS pvl, p.iva_group, p.activo, p.es_baja
+         FROM bonif_cn b
+         LEFT JOIN LATERAL (SELECT * FROM products p2 WHERE p2.tipo = 'sage' AND p2.codigo = b.cn
+                             ORDER BY p2.activo DESC LIMIT 1) p ON TRUE
+        WHERE b.grupo_id = ANY($1::int[]) ORDER BY b.grupo_id, b.cn`, [ids]) : { rows: [] as any[] };
+    const porGrupo = new Map<number, any[]>();
+    for (const r of c.rows) { if (!porGrupo.has(r.grupo_id)) porGrupo.set(r.grupo_id, []); porGrupo.get(r.grupo_id)!.push(r); }
+    const provs = await pool.query(
+      `SELECT g.codigo_proveedor, ${SQL_NOMBRE_PROVEEDOR('g.codigo_proveedor')} AS nombre, COUNT(*)::int AS grupos
+         FROM bonif_grupo g WHERE g.activo AND g.codigo_proveedor IS NOT NULL GROUP BY 1 ORDER BY 2`);
+    res.json({ success: true, proveedores: provs.rows,
+               grupos: g.rows.map(x => ({ ...x, cns: porGrupo.get(x.id) || [] })) });
+  } catch (e) { res.status(500).json({ success: false, error: (e as Error).message }); }
+});
+
+app.post('/api/admin/bonificaciones', verifyToken, requireRealAdmin, async (req: AuthRequest, res: Response) => {
+  try { res.json({ success: true, id: await _bonifGuardar(null, req.body, _quien(req)) }); }
+  catch (e) { res.status(400).json({ success: false, error: (e as Error).message }); }
+});
+
+app.put('/api/admin/bonificaciones/:id', verifyToken, requireRealAdmin, async (req: AuthRequest, res: Response) => {
+  try { res.json({ success: true, id: await _bonifGuardar(parseInt(String(req.params.id), 10) || 0, req.body, _quien(req)) }); }
+  catch (e) { res.status(400).json({ success: false, error: (e as Error).message }); }
+});
+
+// Quitar = desactivar (no se borra: queda el historico).
+app.delete('/api/admin/bonificaciones/:id', verifyToken, requireRealAdmin, async (req: AuthRequest, res: Response) => {
+  try {
+    await pool.query(`UPDATE bonif_grupo SET activo=FALSE, updated_at=NOW(), updated_por=$2 WHERE id=$1`,
+      [parseInt(String(req.params.id), 10) || 0, _quien(req)]);
+    res.json({ success: true });
+  } catch (e) { res.status(400).json({ success: false, error: (e as Error).message }); }
+});
+
+// Visto bueno: «la etiqueta se revisa una vez y se graba».
+app.post('/api/admin/bonificaciones/:id/revisado', verifyToken, requireRealAdmin, async (req: AuthRequest, res: Response) => {
+  try {
+    const ok = req.body?.revisado !== false;
+    await pool.query(`UPDATE bonif_grupo SET revisado_at = CASE WHEN $2 THEN NOW() ELSE NULL END,
+                             revisado_por = CASE WHEN $2 THEN $3 ELSE NULL END WHERE id=$1 AND activo`,
+      [parseInt(String(req.params.id), 10) || 0, ok, _quien(req)]);
+    res.json({ success: true });
+  } catch (e) { res.status(400).json({ success: false, error: (e as Error).message }); }
 });
 
 // ----- POST /api/sync/sage/clients -----

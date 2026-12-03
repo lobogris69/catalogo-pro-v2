@@ -38,7 +38,7 @@ function icono(nombre) {
 // Para el menú agrupado de app.js: cada grupo / apartado lleva su icono de línea.
 const _ICONO_VISTA = { dashboard: 'resumen', hoy: 'hoy', catalogos: 'catalogo', archivo: 'catalogo', productos: 'pedidos', plantillas: 'catalogo',
   clientes: 'tiendas', planning: 'hoy', mapa: 'ruta', 'pedidos-guardados': 'pedidos', comerciales: 'equipo', aula: 'ayuda',
-  coordinacion: 'equipo', configuracion: 'ajustes', cuenta: 'equipo', manual: 'ayuda', 'cambios-precios': 'resumen',
+  coordinacion: 'equipo', configuracion: 'ajustes', cuenta: 'equipo', manual: 'ayuda', 'cambios-precios': 'resumen', bonificaciones: 'resumen',
   catalogo: 'catalogo', ruta: 'tiendas', equipo: 'equipo', ajustes: 'ajustes', ayuda: 'ayuda' };
 function iconoVista(v) { return icono(_ICONO_VISTA[v] || 'catalogo'); }
 

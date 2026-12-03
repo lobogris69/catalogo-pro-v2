@@ -4,7 +4,7 @@
 // Versión visible de la app. IMPORTANTE: subirla a la vez que CACHE_VERSION en
 // sw.js (app.js y sw.js se cachean juntos en el shell del SW, así que esta
 // constante refleja la versión REALMENTE cargada, no la última del servidor).
-const APP_VERSION = 'v343 · 3 dic 2026';
+const APP_VERSION = 'v344 · 3 dic 2026';
 const API = '';
 
 // ============================================================================
@@ -402,6 +402,7 @@ function _gruposNav(esAdmin, esOficina) {
       { v: 'productos',   icon: '📦', label: 'Productos',  ok: esAdmin },
       { v: 'plantillas',  icon: '🏷️', label: 'Plantillas', ok: esAdmin },
       { v: 'cambios-precios', icon: '💶', label: 'Cambios de precio', ok: esAdmin },
+      { v: 'bonificaciones', icon: '🎁', label: 'Bonificaciones', ok: esAdmin },
     ]},
     { id: 'ruta', icon: '🏥', label: 'Clientes y ruta', items: [
       { v: 'clientes',          icon: '🏥', label: 'Clientes',    ok: !esOficina },
@@ -663,7 +664,7 @@ function routerVista() {
 
   // I.2: vistas que NO funcionan offline (requieren API y no tienen cache offline)
   // Clientes y Planning SÍ funcionan offline (I.3 + I-Planning) leyendo desde IndexedDB
-  const vistasOnlineOnly = ['comerciales', 'mapa', 'plantillas', 'configuracion', 'productos', 'dashboard', 'dashboard-completo', 'aula', 'archivo', 'cambios-precios'];
+  const vistasOnlineOnly = ['comerciales', 'mapa', 'plantillas', 'configuracion', 'productos', 'dashboard', 'dashboard-completo', 'aula', 'archivo', 'cambios-precios', 'bonificaciones'];
   if (!navigator.onLine && vistasOnlineOnly.includes(appState.vista)) {
     renderVistaNoDisponibleOffline(appState.vista);
     return;
@@ -691,6 +692,10 @@ function routerVista() {
   }
   if (appState.vista === 'cambios-precios') {
     renderCambiosPrecios();   // cambios-precios.js
+    return;
+  }
+  if (appState.vista === 'bonificaciones') {
+    renderBonificaciones();   // bonificaciones.js
     return;
   }
   if (appState.vista === 'coordinacion') {
