@@ -18184,8 +18184,10 @@ function _tamInicialBloque(w, h, nLineas) {
   const img = document.getElementById('zonas-lienzo-img');
   const ratio = img && img.naturalWidth ? img.naturalHeight / img.naturalWidth : 1.4;
   const altoEnAncho = h * ratio; // alto de la caja medido en % del ANCHO (como tam_rel)
-  const porAlto = altoEnAncho / (nLineas * 1.25 + 0.8);
-  const porAncho = w / 13; // ~22 caracteres por línea
+  // Cuenta interlineado, márgenes y que la oferta suele ocupar dos líneas (probado el 4-dic:
+  // con 1,25 por línea el texto se salía de la caja).
+  const porAlto = altoEnAncho / (nLineas * 1.5 + 1.5);
+  const porAncho = w / 18; // la línea más larga («OFERTA: Expositor: 12 uds −12 %») ≈ 18 em
   return Math.max(0.8, Math.min(4, +Math.min(porAlto, porAncho).toFixed(2)));
 }
 
