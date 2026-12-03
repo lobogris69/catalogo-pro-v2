@@ -2015,7 +2015,7 @@ app.get('/api/health', async (_req, res) => {
       // Marca del build: se sube A MANO en cada cambio de BACKEND. Sin esto no hay
       // forma de saber si Railway ya sirve el codigo nuevo (el APP_VERSION del
       // frontend solo delata los cambios de app.js) y se acaba depurando a ciegas.
-      build: 'v341-cambios-precio-3dic',
+      build: 'v342-proveedor-sage-3dic',
       service: 'CatalogPRO v2',
       db_ms: Date.now() - t0,
       uptime_s: Math.round(process.uptime()),
@@ -9469,10 +9469,15 @@ app.post('/api/sync/sage/products', async (req: Request, res: Response) => {
 // se resume por proveedor/laboratorio y se avisa por Telegram.
 // ============================================================================
 
-// Nombre del proveedor: el que puso Fernando (proveedor_alias) o, si no, una pista sacada
-// de la primera palabra mas repetida en los nombres de sus articulos (ESSITY, VCS...).
+// Nombre del proveedor: el corto que puso Fernando (proveedor_alias); si no hay, la razon
+// social que trae Sage en products.proveedor (la mas repetida); y como ultimo recurso la
+// primera palabra de sus articulos. Antes de la v342 se deducia solo del articulo y salian
+// nombres de MARCA en vez del proveedor real (p. ej. 6866 era Smith & Nephew, no Essity).
 const SQL_NOMBRE_PROVEEDOR = (col: string) => `COALESCE(
   (SELECT pa.nombre FROM proveedor_alias pa WHERE pa.codigo_proveedor = ${col}),
+  (SELECT p3.proveedor FROM products p3
+    WHERE p3.codigo_proveedor = ${col} AND p3.tipo = 'sage' AND NULLIF(TRIM(p3.proveedor), '') IS NOT NULL
+    GROUP BY 1 ORDER BY COUNT(*) DESC LIMIT 1),
   (SELECT split_part(p2.nombre, ' ', 1) FROM products p2
     WHERE p2.codigo_proveedor = ${col} AND p2.tipo = 'sage' AND p2.activo
     GROUP BY 1 ORDER BY COUNT(*) DESC LIMIT 1))`;
