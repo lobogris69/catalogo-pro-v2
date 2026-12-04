@@ -4,7 +4,7 @@
 // Versión visible de la app. IMPORTANTE: subirla a la vez que CACHE_VERSION en
 // sw.js (app.js y sw.js se cachean juntos en el shell del SW, así que esta
 // constante refleja la versión REALMENTE cargada, no la última del servidor).
-const APP_VERSION = 'v359 · 4 dic 2026';
+const APP_VERSION = 'v360 · 4 dic 2026';
 const API = '';
 
 // ============================================================================
@@ -5431,7 +5431,8 @@ function pintarEtiquetaNueva() {
     if (forma) p.style.justifyContent = 'center';
     const s = document.createElement('span');
     s.textContent = (r.campo === 'pvpr' || r.rotulo_pvpr ? 'PVPR ' : 'PVL ') + _etqEur(val); // v357 SCR: PVPR guardado en el PVL
-    s.style.fontSize = px(E.tam_pildora * 0.78);
+    // v360 pegatina (en_forma): su propio tamaño (no el común de la lámina). Mismo criterio que el PDF.
+    s.style.fontSize = px((forma && Number(r.tam_rel) > 0 ? Number(r.tam_rel) : E.tam_pildora) * 0.78);
     p.appendChild(s);
     pintadas.push({ r, p, s });
   });
@@ -5440,7 +5441,8 @@ function pintarEtiquetaNueva() {
   // regla que el PDF (_disenoEtiqueta).
   const fac = pintadas.map(q => { const mw = q.p.clientWidth, sw = q.s.offsetWidth; return (mw > 0 && sw > mw) ? mw / sw : 1; });
   pintadas.forEach((q, i) => {
-    const f = Math.min(...pintadas.map((o, j) => Math.abs(Number(o.r.x) - Number(q.r.x)) < 1.5 ? fac[j] : 1));
+    // (una pegatina en_forma solo se ajusta a sí misma; no entra en la columna)
+    const f = q.r.en_forma ? fac[i] : Math.min(...pintadas.map((o, j) => !o.r.en_forma && Math.abs(Number(o.r.x) - Number(q.r.x)) < 1.5 ? fac[j] : 1));
     if (f < 1) q.s.style.fontSize = (parseFloat(q.s.style.fontSize) * f).toFixed(1) + 'px';
   });
   // 1b) OFERTAS (v352): hueco exacto de la oferta impresa. Manda la ficha de bonificaciones:

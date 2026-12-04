@@ -2121,7 +2121,7 @@ app.get('/api/health', async (_req, res) => {
       // Marca del build: se sube A MANO en cada cambio de BACKEND. Sin esto no hay
       // forma de saber si Railway ya sirve el codigo nuevo (el APP_VERSION del
       // frontend solo delata los cambios de app.js) y se acaba depurando a ciegas.
-      build: 'v359-pvpr-divisor-4dic',
+      build: 'v360-pegatina-tam-propio-4dic',
       service: 'CatalogPRO v2',
       db_ms: Date.now() - t0,
       uptime_s: Math.round(process.uptime()),
@@ -10785,7 +10785,8 @@ async function _cargarEtiquetaLamina(sheetId: number): Promise<{ tam_pildora: nu
     const datos = await datosEtiquetaNueva(pids);
     const zonasBaja = zon.filter((z: any) => datos[z.product_id]?.baja);
     // Tamano UNICO por lamina (la mediana): los recuadros se marcaron a mano y miden distinto.
-    const tams = rec.map((r: any) => Number(r.tam_rel)).filter((n: number) => n > 0).sort((a: number, b: number) => a - b);
+    // v360 las pegatinas (en_forma) llevan su propio tamaño y no cuentan para la mediana.
+    const tams = rec.filter((r: any) => !r.en_forma).map((r: any) => Number(r.tam_rel)).filter((n: number) => n > 0).sort((a: number, b: number) => a - b);
     const tamMediana = tams.length ? tams[Math.floor(tams.length / 2)] : 1.8;
     // v350 TABLAS VIVAS (lotes de expositor) asociadas a la lámina: van dentro de la etiqueta.
     const tab = (await pool.query(
@@ -10998,7 +10999,7 @@ function _disenoEtiqueta(E: any, pageW: number, pageH: number): PrimEtq[] {
     factorPropio.set(r, Math.min(1, maxW / pw0));
   }
   const factorColumna = (r: any) => Math.min(...pintables
-    .filter((o: any) => Math.abs(Number(o.x) - Number(r.x)) < 1.5)
+    .filter((o: any) => !o.en_forma && Math.abs(Number(o.x) - Number(r.x)) < 1.5)
     .map((o: any) => factorPropio.get(o) ?? 1));
   for (const r of (E.pildoras || [])) {
     if (enTabla(r)) continue;
@@ -11021,7 +11022,12 @@ function _disenoEtiqueta(E: any, pageW: number, pageH: number): PrimEtq[] {
     tapaR();
     const txt = (r.campo === 'pvpr' || r.rotulo_pvpr ? 'PVPR ' : 'PVL ') + eur(val);
     // No pasa de su hueco (ver _anchoMaxPildora) y toda su columna va al mismo tamaño.
-    const fs = fsBase * factorColumna(r);
+    // v360 pegatina (en_forma): su propio tamaño, sin pasar del ancho de la pegatina.
+    let fs = fsBase * Math.min(1, factorColumna(r));
+    if (forma && Number(r.tam_rel) > 0) {
+      const f0 = pt(Number(r.tam_rel) * 0.78);
+      fs = f0 * Math.min(1, X(w) * 0.92 / (_anchoTextoEtq(txt, f0, true) + f0 * 0.9));
+    }
     const pw = _anchoTextoEtq(txt, fs, true) + fs * 0.9, ph = fs * 1.31;
     const px = forma ? X(x) + Math.max(0, (X(w) - pw) / 2) : X(x), py = Y(y) + Y(h) / 2 - ph / 2, o = fs * 0.08;
     P.push({ t: 'rect', x: px - o, y: py - o, w: pw + 2 * o, h: ph + 2 * o, r: fs * 0.45 + o, fill: '#ffffff' });
