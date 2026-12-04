@@ -2118,7 +2118,7 @@ app.get('/api/health', async (_req, res) => {
       // Marca del build: se sube A MANO en cada cambio de BACKEND. Sin esto no hay
       // forma de saber si Railway ya sirve el codigo nuevo (el APP_VERSION del
       // frontend solo delata los cambios de app.js) y se acaba depurando a ciegas.
-      build: 'v355-divisor-unidad-4dic',
+      build: 'v356-tapa-redonda-4dic',
       service: 'CatalogPRO v2',
       db_ms: Date.now() - t0,
       uptime_s: Math.round(process.uptime()),
@@ -10993,7 +10993,9 @@ function _disenoEtiqueta(E: any, pageW: number, pageH: number): PrimEtq[] {
     const w = forma ? Number(r.ancho) : Number(r.ancho) * 1.15, h = forma ? Number(r.alto) : Number(r.alto) * 1.25;
     const tapaR = () => {
       if (!forma) { tapa(x, y, w, h, r.color_fondo); return; }
-      P.push({ t: 'rect', x: X(x), y: Y(y), w: X(w), h: Y(h), r: Math.min(X(w), Y(h)) * 0.3, fill: _colorEtq(r.color_fondo) });
+      // v356 hueco casi cuadrado = pegatina redonda: la tapa es un círculo.
+      const cuad = Math.abs(X(w) - Y(h)) < 0.15 * Math.max(X(w), Y(h));
+      P.push({ t: 'rect', x: X(x), y: Y(y), w: X(w), h: Y(h), r: Math.min(X(w), Y(h)) * (cuad ? 0.5 : 0.3), fill: _colorEtq(r.color_fondo) });
     };
     if (conBloque.has(Number(r.product_id))) { tapaR(); continue; }
     const d = D[r.product_id];

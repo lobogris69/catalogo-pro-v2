@@ -4,7 +4,7 @@
 // Versión visible de la app. IMPORTANTE: subirla a la vez que CACHE_VERSION en
 // sw.js (app.js y sw.js se cachean juntos en el shell del SW, así que esta
 // constante refleja la versión REALMENTE cargada, no la última del servidor).
-const APP_VERSION = 'v355 · 4 dic 2026';
+const APP_VERSION = 'v356 · 4 dic 2026';
 const API = '';
 
 // ============================================================================
@@ -5350,7 +5350,9 @@ function pintarEtiquetaNueva() {
       const t = add('etq-tapa', x, y, w, h, r.color_fondo || '#fff');
       if (forma) {
         const altoPx = img && img.naturalWidth ? anchoPx * img.naturalHeight / img.naturalWidth : anchoPx;
-        t.style.borderRadius = (Math.min(w * anchoPx, h * altoPx) / 100 * 0.3).toFixed(1) + 'px';
+        // v356 hueco casi cuadrado = pegatina redonda: tapa circular (igual que el PDF).
+        const wp = w * anchoPx / 100, hp = h * altoPx / 100;
+        t.style.borderRadius = (Math.min(wp, hp) * (Math.abs(wp - hp) < 0.15 * Math.max(wp, hp) ? 0.5 : 0.3)).toFixed(1) + 'px';
       }
     };
     if (conBloque.has(Number(r.product_id))) { tapaR(); return; }
