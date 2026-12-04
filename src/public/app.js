@@ -4,7 +4,7 @@
 // Versión visible de la app. IMPORTANTE: subirla a la vez que CACHE_VERSION en
 // sw.js (app.js y sw.js se cachean juntos en el shell del SW, así que esta
 // constante refleja la versión REALMENTE cargada, no la última del servidor).
-const APP_VERSION = 'v353 · 4 dic 2026';
+const APP_VERSION = 'v354 · 4 dic 2026';
 const API = '';
 
 // ============================================================================
@@ -5341,13 +5341,24 @@ function pintarEtiquetaNueva() {
     if (_dentroDeTablaEtq(r, tablas)) return;
     const d = D[r.product_id];
     // Tapa un poco más que el número viejo (como la reescritura antigua) para no dejar restos.
-    const x = r.x, y = r.y - r.alto * 0.12, w = r.ancho * 1.15, h = r.alto * 1.25;
-    if (conBloque.has(Number(r.product_id))) { add('etq-tapa', x, y, w, h, r.color_fondo || '#fff'); return; }
+    // v354 en_forma (precio dentro de un círculo): caja exacta, esquinas redondeadas y píldora
+    // centrada. Mismo dibujo que el PDF (_disenoEtiqueta).
+    const forma = !!r.en_forma;
+    const x = r.x, y = forma ? r.y : r.y - r.alto * 0.12, w = forma ? r.ancho : r.ancho * 1.15, h = forma ? r.alto : r.alto * 1.25;
+    const tapaR = () => {
+      const t = add('etq-tapa', x, y, w, h, r.color_fondo || '#fff');
+      if (forma) {
+        const altoPx = img && img.naturalWidth ? anchoPx * img.naturalHeight / img.naturalWidth : anchoPx;
+        t.style.borderRadius = (Math.min(w * anchoPx, h * altoPx) / 100 * 0.3).toFixed(1) + 'px';
+      }
+    };
+    if (conBloque.has(Number(r.product_id))) { tapaR(); return; }
     if (!d || d.baja) return; // de baja: lo tapa la banda; sin datos: queda el impreso
     const val = r.campo === 'pvpr' ? d.pvpr : d.pvl;
     if (val == null) return; // sin precio: mejor el impreso que un hueco
-    add('etq-tapa', x, y, w, h, r.color_fondo || '#fff');
-    const p = add('etq-pildora', x, y, _anchoMaxPildora(r, [...(E.pildoras || []), ...(E.ofertas || [])]), h);
+    tapaR();
+    const p = add('etq-pildora', x, y, forma ? w : _anchoMaxPildora(r, [...(E.pildoras || []), ...(E.ofertas || [])]), h);
+    if (forma) p.style.justifyContent = 'center';
     const s = document.createElement('span');
     s.textContent = (r.campo === 'pvpr' ? 'PVPR ' : 'PVL ') + _etqEur(val);
     s.style.fontSize = px(E.tam_pildora * 0.78);

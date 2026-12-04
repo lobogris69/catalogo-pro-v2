@@ -1515,6 +1515,9 @@ async function initDB(): Promise<void> {
       ALTER TABLE lamina_recuadro ADD COLUMN IF NOT EXISTS revisar BOOLEAN NOT NULL DEFAULT FALSE;
       ALTER TABLE lamina_recuadro ADD COLUMN IF NOT EXISTS nota VARCHAR(200);
       ALTER TABLE lamina_recuadro ADD COLUMN IF NOT EXISTS valor_impreso DECIMAL(10,2);
+      -- v354 precio «de diseño» dentro de una forma (círculo rojo de la lámina 3 de Lomhifar): la
+      -- tapa es la caja EXACTA con esquinas redondeadas (no se sale de la forma) y la píldora va centrada.
+      ALTER TABLE lamina_recuadro ADD COLUMN IF NOT EXISTS en_forma BOOLEAN NOT NULL DEFAULT FALSE;
 
       -- ===== F4 precios dinamicos: OFERTAS / CAMPANAS (ventana inicio-fin) =====
       -- La empresa define ofertas EN LA APP (no vienen de Sage). A diferencia del precio
@@ -2113,7 +2116,7 @@ app.get('/api/health', async (_req, res) => {
       // Marca del build: se sube A MANO en cada cambio de BACKEND. Sin esto no hay
       // forma de saber si Railway ya sirve el codigo nuevo (el APP_VERSION del
       // frontend solo delata los cambios de app.js) y se acaba depurando a ciegas.
-      build: 'v353-ofertas-letra-hueco-4dic',
+      build: 'v354-precio-en-forma-4dic',
       service: 'CatalogPRO v2',
       db_ms: Date.now() - t0,
       uptime_s: Math.round(process.uptime()),
@@ -10741,7 +10744,7 @@ app.get('/api/sheets/:sheetId/etiqueta-nueva', verifyToken, async (req: AuthRequ
 // Posiciones y datos de la etiqueta de una lámina (lo comparten el visor y el PDF).
 async function _cargarEtiquetaLamina(sheetId: number): Promise<{ tam_pildora: number; pildoras: any[]; ofertas: any[]; bloques: any[]; zonas_baja: any[]; datos: Record<number, any>; tablas: any[] }> {
     const todos = (await pool.query(
-      `SELECT id, product_id, campo, x, y, ancho, alto, tam_rel, color_fondo FROM lamina_recuadro
+      `SELECT id, product_id, campo, x, y, ancho, alto, tam_rel, color_fondo, en_forma FROM lamina_recuadro
         WHERE sheet_id = $1 AND activo AND campo IN ('pvf','pvpr','oferta') ORDER BY id`, [sheetId])).rows;
     // v352 los recuadros 'oferta' son el hueco de la oferta impresa (píldora granate de VCS).
     const rec = todos.filter((r: any) => r.campo !== 'oferta');
@@ -10963,7 +10966,7 @@ function _disenoEtiqueta(E: any, pageW: number, pageH: number): PrimEtq[] {
   // Los vecinos de una píldora incluyen las ofertas: el precio no se mete encima de la oferta de su fila.
   const vecinos = [...(E.pildoras || []), ...(E.ofertas || [])];
   for (const r of pintables) {
-    const maxW = X(_anchoMaxPildora(r, vecinos));
+    const maxW = r.en_forma ? X(Number(r.ancho)) : X(_anchoMaxPildora(r, vecinos));
     const pw0 = _anchoTextoEtq(txtPildora(r)!, fsBase, true) + fsBase * 0.9;
     factorPropio.set(r, Math.min(1, maxW / pw0));
   }
@@ -10972,18 +10975,26 @@ function _disenoEtiqueta(E: any, pageW: number, pageH: number): PrimEtq[] {
     .map((o: any) => factorPropio.get(o) ?? 1));
   for (const r of (E.pildoras || [])) {
     if (enTabla(r)) continue;
-    const x = Number(r.x), y = Number(r.y) - Number(r.alto) * 0.12, w = Number(r.ancho) * 1.15, h = Number(r.alto) * 1.25;
-    if (conBloque.has(Number(r.product_id))) { tapa(x, y, w, h, r.color_fondo); continue; }
+    // v354 en_forma: caja exacta y redondeada (precio dentro de un círculo); si no, la tapa
+    // es algo mayor que el número viejo para no dejar restos.
+    const forma = !!r.en_forma;
+    const x = Number(r.x), y = forma ? Number(r.y) : Number(r.y) - Number(r.alto) * 0.12;
+    const w = forma ? Number(r.ancho) : Number(r.ancho) * 1.15, h = forma ? Number(r.alto) : Number(r.alto) * 1.25;
+    const tapaR = () => {
+      if (!forma) { tapa(x, y, w, h, r.color_fondo); return; }
+      P.push({ t: 'rect', x: X(x), y: Y(y), w: X(w), h: Y(h), r: Math.min(X(w), Y(h)) * 0.3, fill: _colorEtq(r.color_fondo) });
+    };
+    if (conBloque.has(Number(r.product_id))) { tapaR(); continue; }
     const d = D[r.product_id];
     if (!d || d.baja) continue;
     const val = r.campo === 'pvpr' ? d.pvpr : d.pvl;
     if (val == null) continue;
-    tapa(x, y, w, h, r.color_fondo);
+    tapaR();
     const txt = (r.campo === 'pvpr' ? 'PVPR ' : 'PVL ') + eur(val);
     // No pasa de su hueco (ver _anchoMaxPildora) y toda su columna va al mismo tamaño.
     const fs = fsBase * factorColumna(r);
     const pw = _anchoTextoEtq(txt, fs, true) + fs * 0.9, ph = fs * 1.31;
-    const px = X(x), py = Y(y) + Y(h) / 2 - ph / 2, o = fs * 0.08;
+    const px = forma ? X(x) + Math.max(0, (X(w) - pw) / 2) : X(x), py = Y(y) + Y(h) / 2 - ph / 2, o = fs * 0.08;
     P.push({ t: 'rect', x: px - o, y: py - o, w: pw + 2 * o, h: ph + 2 * o, r: fs * 0.45 + o, fill: '#ffffff' });
     P.push({ t: 'rect', x: px, y: py, w: pw, h: ph, r: fs * 0.45, fill: MAG });
     P.push({ t: 'text', x: px + fs * 0.45, y: py + ph / 2 + fs * BASE, s: txt, size: fs, bold: true, color: '#ffffff' });
