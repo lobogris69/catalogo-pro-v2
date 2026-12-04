@@ -4,7 +4,7 @@
 // Versión visible de la app. IMPORTANTE: subirla a la vez que CACHE_VERSION en
 // sw.js (app.js y sw.js se cachean juntos en el shell del SW, así que esta
 // constante refleja la versión REALMENTE cargada, no la última del servidor).
-const APP_VERSION = 'v351 · 4 dic 2026';
+const APP_VERSION = 'v352 · 4 dic 2026';
 const API = '';
 
 // ============================================================================
@@ -5347,7 +5347,7 @@ function pintarEtiquetaNueva() {
     const val = r.campo === 'pvpr' ? d.pvpr : d.pvl;
     if (val == null) return; // sin precio: mejor el impreso que un hueco
     add('etq-tapa', x, y, w, h, r.color_fondo || '#fff');
-    const p = add('etq-pildora', x, y, _anchoMaxPildora(r, E.pildoras || []), h);
+    const p = add('etq-pildora', x, y, _anchoMaxPildora(r, [...(E.pildoras || []), ...(E.ofertas || [])]), h);
     const s = document.createElement('span');
     s.textContent = (r.campo === 'pvpr' ? 'PVPR ' : 'PVL ') + _etqEur(val);
     s.style.fontSize = px(E.tam_pildora * 0.78);
@@ -5361,6 +5361,27 @@ function pintarEtiquetaNueva() {
   pintadas.forEach((q, i) => {
     const f = Math.min(...pintadas.map((o, j) => Math.abs(Number(o.r.x) - Number(q.r.x)) < 1.5 ? fac[j] : 1));
     if (f < 1) q.s.style.fontSize = (parseFloat(q.s.style.fontSize) * f).toFixed(1) + 'px';
+  });
+  // 1b) OFERTAS (v352): hueco exacto de la oferta impresa. Manda la ficha de bonificaciones:
+  //     sin ficha se deja lo impreso; «sin bonificación» tapa; si no, píldora granate. Si no
+  //     cabe, letra más pequeña. Misma regla que el PDF (_disenoEtiqueta).
+  (E.ofertas || []).forEach(o => {
+    if (_dentroDeTablaEtq(o, tablas)) return;
+    const d = D[o.product_id];
+    if (!d || d.baja || d.oferta_pildora == null) return;
+    const caja = add('etq-tapa etq-oferta-caja', o.x, o.y, o.ancho, o.alto, o.color_fondo || '#fff');
+    if (!d.oferta_pildora) return;
+    const s = document.createElement('span');
+    s.className = 'etq-oferta-pildora';
+    s.innerHTML = '<small>OFERTA</small> ' + escape(d.oferta_pildora);
+    let fs = E.tam_pildora * 0.78 * anchoPx / 100;
+    s.style.fontSize = fs.toFixed(1) + 'px';
+    const envol = document.createElement('div');   // la píldora es «inline» para que cada renglón sea una píldora
+    envol.style.maxWidth = '100%';
+    envol.appendChild(s); caja.appendChild(envol);
+    for (let i = 0; i < 9 && (envol.offsetHeight > caja.clientHeight + 1 || envol.scrollWidth > caja.clientWidth + 1); i++) {
+      fs *= 0.93; s.style.fontSize = fs.toFixed(1) + 'px';
+    }
   });
   // 2) BLOQUES completos (CN, PVL, PVPR, oferta, IVA) con sus tapas.
   (E.bloques || []).forEach(b => {

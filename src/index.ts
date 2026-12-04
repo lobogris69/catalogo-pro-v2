@@ -1735,6 +1735,10 @@ async function initDB(): Promise<void> {
         PRIMARY KEY (grupo_id, cn)
       );
       CREATE INDEX IF NOT EXISTS idx_bonif_cn_cn ON bonif_cn(cn);
+      -- v352 (4-dic-2026): oferta en TEXTO LIBRE para lo que no cabe en escalones
+      -- («10+2+EXPO», «EXPOSITOR COMBINADO 20+4 + 2 TESTERS» de VCS). Si esta, manda sobre
+      -- los escalones en la etiqueta.
+      ALTER TABLE bonif_grupo ADD COLUMN IF NOT EXISTS texto_oferta VARCHAR(200);
       -- v346 (4-dic-2026): ETIQUETA NUEVA en CATALOGOS PARALELOS. La lamina de siempre no
       -- se toca: encima se pinta una etiqueta propia con CN, PVL, PVPR, oferta e IVA sacados
       -- de Sage / tarifa / ficha de bonificaciones. Estado por catalogo: 'no' (nadie la ve),
@@ -2109,7 +2113,7 @@ app.get('/api/health', async (_req, res) => {
       // Marca del build: se sube A MANO en cada cambio de BACKEND. Sin esto no hay
       // forma de saber si Railway ya sirve el codigo nuevo (el APP_VERSION del
       // frontend solo delata los cambios de app.js) y se acaba depurando a ciegas.
-      build: 'v351-pildoras-por-columna-4dic',
+      build: 'v352-ofertas-etiqueta-4dic',
       service: 'CatalogPRO v2',
       db_ms: Date.now() - t0,
       uptime_s: Math.round(process.uptime()),
@@ -9884,6 +9888,7 @@ function _bonifLimpiar(b: any) {
     codigo_proveedor: String(b?.codigo_proveedor ?? '').trim().slice(0, 50) || null,
     nombre: String(b?.nombre ?? '').trim().slice(0, 160),
     ambito, contexto, escalones, cns,
+    texto_oferta: String(b?.texto_oferta ?? '').replace(/\s+/g, ' ').trim().slice(0, 200) || null,
     notas: String(b?.notas ?? '').trim().slice(0, 2000) || null,
     lamina_ref: String(b?.lamina_ref ?? '').trim().slice(0, 60) || null,
     orden: parseInt(b?.orden, 10) || 0,
@@ -9902,16 +9907,16 @@ async function _bonifGuardar(id: number | null, b: any, quien: string) {
       // Al cambiar algo, la revision se pierde: hay que volver a darle el visto bueno.
       const u = await client.query(
         `UPDATE bonif_grupo SET codigo_proveedor=$2, nombre=$3, ambito=$4, contexto=$5, escalones=$6::jsonb, notas=$7,
-                lamina_ref=$8, orden=$9, updated_at=NOW(), updated_por=$10, revisado_at=NULL, revisado_por=NULL
+                lamina_ref=$8, orden=$9, updated_at=NOW(), updated_por=$10, revisado_at=NULL, revisado_por=NULL, texto_oferta=$11
           WHERE id=$1 AND activo RETURNING id`,
-        [gid, g.codigo_proveedor, g.nombre, g.ambito, g.contexto, JSON.stringify(g.escalones), g.notas, g.lamina_ref, g.orden, quien]);
+        [gid, g.codigo_proveedor, g.nombre, g.ambito, g.contexto, JSON.stringify(g.escalones), g.notas, g.lamina_ref, g.orden, quien, g.texto_oferta]);
       if (!u.rowCount) throw new Error('Ese grupo no existe');
       await client.query(`DELETE FROM bonif_cn WHERE grupo_id=$1`, [gid]);
     } else {
       const r = await client.query(
-        `INSERT INTO bonif_grupo (codigo_proveedor, nombre, ambito, contexto, escalones, notas, lamina_ref, orden, updated_por)
-         VALUES ($1,$2,$3,$4,$5::jsonb,$6,$7,$8,$9) RETURNING id`,
-        [g.codigo_proveedor, g.nombre, g.ambito, g.contexto, JSON.stringify(g.escalones), g.notas, g.lamina_ref, g.orden, quien]);
+        `INSERT INTO bonif_grupo (codigo_proveedor, nombre, ambito, contexto, escalones, notas, lamina_ref, orden, updated_por, texto_oferta)
+         VALUES ($1,$2,$3,$4,$5::jsonb,$6,$7,$8,$9,$10) RETURNING id`,
+        [g.codigo_proveedor, g.nombre, g.ambito, g.contexto, JSON.stringify(g.escalones), g.notas, g.lamina_ref, g.orden, quien, g.texto_oferta]);
       gid = r.rows[0].id;
     }
     for (const c of g.cns) {
@@ -10596,6 +10601,8 @@ const IVA_GRUPO_SAGE: Record<string, number> = { '1': 21, '2': 10, '3': 4 };
 function _fmtEurEtq(n: number): string { return n.toFixed(2).replace('.', ',') + ' €'; }
 
 function _textoEscalones(g: any): string {
+  // v352 texto libre (VCS: «10+2+EXPO»): manda sobre los escalones.
+  if (g.texto_oferta && String(g.texto_oferta).trim()) return String(g.texto_oferta).trim();
   const esc = Array.isArray(g.escalones) ? g.escalones : [];
   const partes = esc.map((e: any) => {
     if (e && e.regalo != null) return `${e.uds}+${e.regalo}`;
@@ -10631,14 +10638,16 @@ async function datosEtiquetaNueva(productIds: number[]): Promise<Record<number, 
   const cnsDe = (p: any): string[] => {
     const c = String(p.codigo || '').trim(); const s: string[] = [];
     if (/^\d{6}$/.test(c)) { s.push(c); const c7 = cnConControl(c); if (c7) s.push(c7); }
-    else if (/^\d{7}$/.test(c)) { s.push(c, c.slice(0, 6)); }
+    // 7 cifras: solo es «C.N. + dígito de control» si el dígito cuadra. En Sage hay códigos de
+    // 7 cifras que son OTRO artículo (1787361 = pastillero; 178736 = Pretty Lips): v352.
+    else if (/^\d{7}$/.test(c)) { s.push(c); if (cnConControl(c.slice(0, 6)) === c) s.push(c.slice(0, 6)); }
     else if (c) s.push(c);
     if (p.ean) s.push(String(p.ean));
     return s;
   };
   const todosCn = Array.from(new Set(prods.flatMap(cnsDe)));
   const bon = todosCn.length ? (await pool.query(
-    `SELECT b.cn, b.sin_bonificacion, g.id, g.nombre, g.ambito, g.contexto, g.escalones
+    `SELECT b.cn, b.sin_bonificacion, g.id, g.nombre, g.ambito, g.contexto, g.escalones, g.texto_oferta
        FROM bonif_cn b JOIN bonif_grupo g ON g.id = b.grupo_id AND g.activo
       WHERE b.cn = ANY($1::text[]) ORDER BY (g.contexto = 'lote'), g.id`, [todosCn])).rows : [];
   for (const p of prods) {
@@ -10679,17 +10688,29 @@ async function datosEtiquetaNueva(productIds: number[]): Promise<Record<number, 
     else if (/^\d{7}$/.test(c)) cn = c.slice(0, 6) + '.' + c.slice(6);
     else if (!enSage) avisos.push('Pendiente de alta en Sage: aún no tiene C.N.');
     // --- Oferta
+    // Primero lo EXACTO (su código de Sage o su EAN); las variantes 6↔7 cifras solo si no hay.
+    // Un código de Sage puede ser a la vez el C.N. completo de otro artículo (1787361, v352).
+    const exactos = new Set([String(p.codigo || '').trim(), String(p.ean || '').trim()].filter(Boolean));
     const mis = new Set(cnsDe(p));
-    const grupos = bon.filter((b: any) => mis.has(String(b.cn)));
+    const deExacto = bon.filter((b: any) => exactos.has(String(b.cn)));
+    const grupos = deExacto.length ? deExacto : bon.filter((b: any) => mis.has(String(b.cn)));
     let oferta = '';
     if (grupos.some((g: any) => g.sin_bonificacion)) oferta = '';
     else if (grupos.length) oferta = grupos.map(_textoEscalones).filter(Boolean).join(' / ');
     else if (t && t.n_mas_n && t.bonificacion) oferta = String(t.bonificacion);
     else if (p.oferta_texto) oferta = String(p.oferta_texto);
+    // v352 Oferta para la PÍLDORA de oferta de la lámina (venta suelta). Solo sale de la FICHA:
+    //   null = el artículo no está en la ficha → se deja la oferta impresa;
+    //   ''   = la ficha dice «sin bonificación» → se tapa la impresa;
+    //   texto = lo que diga la ficha.
+    const sueltos = grupos.filter((g: any) => g.contexto !== 'lote');
+    let ofertaPildora: string | null = null;
+    if (sueltos.some((g: any) => g.sin_bonificacion)) ofertaPildora = '';
+    else if (sueltos.length) ofertaPildora = sueltos.map(_textoEscalones).filter(Boolean).join(' / ');
     const baja = !!p.es_baja || p.activo === false;
     if (baja) avisos.push('Dado de baja en Sage: la etiqueta dice «Ya no disponible»');
     out[p.id] = {
-      nombre: p.nombre, cn, ean: p.ean || null, pvl, pvpr, iva, oferta, baja,
+      nombre: p.nombre, cn, ean: p.ean || null, pvl, pvpr, iva, oferta, oferta_pildora: ofertaPildora, baja,
       fuente_pvl: fuentePvl, fuente_pvpr: fuentePvpr, n_mas_n: !!(t && t.n_mas_n), avisos
     };
   }
@@ -10718,16 +10739,19 @@ app.get('/api/sheets/:sheetId/etiqueta-nueva', verifyToken, async (req: AuthRequ
 });
 
 // Posiciones y datos de la etiqueta de una lámina (lo comparten el visor y el PDF).
-async function _cargarEtiquetaLamina(sheetId: number): Promise<{ tam_pildora: number; pildoras: any[]; bloques: any[]; zonas_baja: any[]; datos: Record<number, any>; tablas: any[] }> {
-    const rec = (await pool.query(
+async function _cargarEtiquetaLamina(sheetId: number): Promise<{ tam_pildora: number; pildoras: any[]; ofertas: any[]; bloques: any[]; zonas_baja: any[]; datos: Record<number, any>; tablas: any[] }> {
+    const todos = (await pool.query(
       `SELECT id, product_id, campo, x, y, ancho, alto, tam_rel, color_fondo FROM lamina_recuadro
-        WHERE sheet_id = $1 AND activo AND campo IN ('pvf','pvpr') ORDER BY id`, [sheetId])).rows;
+        WHERE sheet_id = $1 AND activo AND campo IN ('pvf','pvpr','oferta') ORDER BY id`, [sheetId])).rows;
+    // v352 los recuadros 'oferta' son el hueco de la oferta impresa (píldora granate de VCS).
+    const rec = todos.filter((r: any) => r.campo !== 'oferta');
+    const ofertas = todos.filter((r: any) => r.campo === 'oferta');
     const blq = (await pool.query(
       `SELECT id, product_id, x, y, ancho, alto, lineas, tam_rel, tapar FROM lamina_etiqueta
         WHERE sheet_id = $1 AND activo ORDER BY id`, [sheetId])).rows;
     const zon = (await pool.query(
       `SELECT id, product_id, x, y, ancho, alto FROM sheet_zones WHERE sheet_id = $1 AND product_id IS NOT NULL`, [sheetId])).rows;
-    const pids = [...rec, ...blq, ...zon].map((r: any) => Number(r.product_id)).filter(Boolean);
+    const pids = [...todos, ...blq, ...zon].map((r: any) => Number(r.product_id)).filter(Boolean);
     const datos = await datosEtiquetaNueva(pids);
     const zonasBaja = zon.filter((z: any) => datos[z.product_id]?.baja);
     // Tamano UNICO por lamina (la mediana): los recuadros se marcaron a mano y miden distinto.
@@ -10744,7 +10768,7 @@ async function _cargarEtiquetaLamina(sheetId: number): Promise<{ tam_pildora: nu
       const { avisos } = await _vivificarConSage(t.datos);
       tablas.push({ id: t.id, tabla_id: t.tabla_id, nombre: t.nombre, x: Number(t.x), y: Number(t.y), ancho: Number(t.ancho), alto: Number(t.alto), avisos });
     }
-    return { tam_pildora: tamMediana, pildoras: rec, bloques: blq, zonas_baja: zonasBaja, datos, tablas };
+    return { tam_pildora: tamMediana, pildoras: rec, ofertas, bloques: blq, zonas_baja: zonasBaja, datos, tablas };
 }
 
 // v350 PVL de Sage de los C.N. de una tabla de expositor (6 cifras, o 7 con su dígito).
@@ -10823,7 +10847,7 @@ async function _etiquetaPdfSiToca(sheetId: number, verPrueba: boolean): Promise<
   const estado = r.rows[0]?.estado || 'no';
   if (!(estado === 'activa' || (estado === 'prueba' && verPrueba))) return null;
   const E = await _cargarEtiquetaLamina(sheetId);
-  if (!E.pildoras.length && !E.bloques.length && !E.zonas_baja.length && !E.tablas.length) return null;
+  if (!E.pildoras.length && !E.ofertas.length && !E.bloques.length && !E.zonas_baja.length && !E.tablas.length) return null;
   await _prepararTablasEtiqueta(E, sheetId);
   return E;
 }
@@ -10899,6 +10923,8 @@ function _dentroDeTablaEtq(r: any, tablas: any[]): boolean {
   return tablas.some((t: any) => cx >= t.x && cx <= t.x + t.ancho && cy >= t.y && cy <= t.y + t.alto);
 }
 
+// Granate de las ofertas (el mismo de las láminas de VCS); en el visor, .etq-oferta-pildora.
+const OFERTA_ETQ = '#b82133';
 function _disenoEtiqueta(E: any, pageW: number, pageH: number): PrimEtq[] {
   const P: PrimEtq[] = [];
   const MAG = '#cc007a', OSCURO = '#2b2a29';
@@ -10934,8 +10960,10 @@ function _disenoEtiqueta(E: any, pageW: number, pageH: number): PrimEtq[] {
   };
   const pintables = (E.pildoras || []).filter((r: any) => !enTabla(r) && !conBloque.has(Number(r.product_id)) && txtPildora(r));
   const factorPropio = new Map<any, number>();
+  // Los vecinos de una píldora incluyen las ofertas: el precio no se mete encima de la oferta de su fila.
+  const vecinos = [...(E.pildoras || []), ...(E.ofertas || [])];
   for (const r of pintables) {
-    const maxW = X(_anchoMaxPildora(r, E.pildoras || []));
+    const maxW = X(_anchoMaxPildora(r, vecinos));
     const pw0 = _anchoTextoEtq(txtPildora(r)!, fsBase, true) + fsBase * 0.9;
     factorPropio.set(r, Math.min(1, maxW / pw0));
   }
@@ -10959,6 +10987,31 @@ function _disenoEtiqueta(E: any, pageW: number, pageH: number): PrimEtq[] {
     P.push({ t: 'rect', x: px - o, y: py - o, w: pw + 2 * o, h: ph + 2 * o, r: fs * 0.45 + o, fill: '#ffffff' });
     P.push({ t: 'rect', x: px, y: py, w: pw, h: ph, r: fs * 0.45, fill: MAG });
     P.push({ t: 'text', x: px + fs * 0.45, y: py + ph / 2 + fs * BASE, s: txt, size: fs, bold: true, color: '#ffffff' });
+  }
+  // 1b) v352 OFERTAS: el recuadro 'oferta' es el hueco EXACTO de la oferta impresa. Manda la
+  //     ficha de bonificaciones: si el artículo no está en ella, se deja lo impreso; si dice
+  //     «sin bonificación», se tapa; si no, píldora granate con su texto (en varios renglones
+  //     si hace falta, como la impresa; si no cabe, letra más pequeña).
+  for (const o of (E.ofertas || [])) {
+    if (enTabla(o)) continue;
+    const d = D[o.product_id];
+    if (!d || d.baja || d.oferta_pildora == null) continue;
+    tapa(Number(o.x), Number(o.y), Number(o.ancho), Number(o.alto), o.color_fondo);
+    if (!d.oferta_pildora) continue;
+    const bx = X(o.x), by = Y(o.y), bw = X(o.ancho), bh = Y(o.alto);
+    const partes: TrozoEtq[] = [{ s: 'OFERTA ', bold: false, color: '#ffffff' }, { s: t(d.oferta_pildora), bold: true, color: '#ffffff' }];
+    let fs = fsBase, rr = _partirLineaEtq(partes, fs, bw - fs * 0.9);
+    const cabe = (f: number, n: number) => n * f * 1.31 + (n - 1) * f * 0.3 <= bh + 0.5;
+    while (fs > fsBase * 0.55 && (!cabe(fs, rr.length) || rr.some(x => x.ancho + fs * 0.9 > bw + 0.5))) {
+      fs *= 0.93; rr = _partirLineaEtq(partes, fs, bw - fs * 0.9);
+    }
+    const ph = fs * 1.31, gap = fs * 0.3;
+    const y0 = by + Math.max(0, (bh - (rr.length * ph + (rr.length - 1) * gap)) / 2);
+    rr.forEach((ren, i) => {
+      const py = y0 + i * (ph + gap), pw = Math.min(bw, ren.ancho + fs * 0.9);
+      P.push({ t: 'rect', x: bx, y: py, w: pw, h: ph, r: fs * 0.45, fill: OFERTA_ETQ });
+      for (const tr of ren.trozos) P.push({ t: 'text', x: bx + fs * 0.45 + tr.dx, y: py + ph / 2 + fs * BASE, s: tr.s, size: fs, bold: tr.bold, color: tr.color });
+    });
   }
   // 2) BLOQUES con sus tapas
   for (const b of (E.bloques || [])) {

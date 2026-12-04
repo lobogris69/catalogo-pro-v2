@@ -4291,6 +4291,14 @@ body.con-banner-update .barra-enlace {
   padding: .08em .45em; border-radius: .45em; font-family: Arial, Helvetica, sans-serif;
   font-variant-numeric: tabular-nums; box-shadow: 0 0 0 .08em #fff;
 }
+/* v352 oferta de la lámina (VCS): hueco exacto de la impresa; cada renglón, una píldora granate */
+.etq-oferta-caja { display: flex; align-items: center; overflow: hidden; }
+.etq-oferta-pildora {
+  display: inline; background: #b82133; color: #fff; font-weight: 700; line-height: 1.6;
+  padding: .12em .45em; border-radius: .45em; font-family: Arial, Helvetica, sans-serif;
+  -webkit-box-decoration-break: clone; box-decoration-break: clone;
+}
+.etq-oferta-pildora small { font-size: 1em; font-weight: 400; }
 .etq-bloque {
   position: absolute; background: #fff; border: .12em solid #cc007a; border-radius: .5em;
   padding: .3em .5em; display: flex; flex-direction: column; justify-content: center; gap: .12em;

@@ -24,6 +24,8 @@ function _bfEscalonTxt(e) {
   return `${e.uds} uds −${String(e.dto).replace('.', ',')} %`;
 }
 function bfOfertaTxt(g) {
+  // v352 texto libre («10+2+EXPO» de VCS): manda sobre los escalones, igual que en la etiqueta.
+  if (g.texto_oferta && String(g.texto_oferta).trim()) return 'OFERTA: ' + String(g.texto_oferta).trim();
   const es = g.escalones || [];
   return es.length ? 'OFERTA: ' + es.map(_bfEscalonTxt).join(' · ') : 'Sin oferta';
 }
@@ -40,7 +42,7 @@ function _bfAvisos(g) {
       av.push(`El CN ${c.cn} tiene pedido mínimo ${c.pedido_minimo} y el escalado empieza en ${primero}.`);
     }
   }
-  if (!es.length && !(g.cns || []).some(c => c.pedido_minimo)) av.push('No tiene escalones ni pedido mínimo.');
+  if (!es.length && !g.texto_oferta && !(g.cns || []).some(c => c.pedido_minimo)) av.push('No tiene escalones ni pedido mínimo.');
   return av;
 }
 
@@ -165,6 +167,9 @@ function bfEditar(id) {
       <div class="bf-escalones"></div>
       <button type="button" class="btn btn-secondary" style="padding:4px 10px;margin:4px 0 12px" onclick="bfAddEscalon(this.closest('.bf-form'))">+ Añadir escalón</button>
 
+      <label style="display:block;font-weight:600;margin:6px 0 4px">O la oferta tal cual ${ayuda('Para ofertas que no caben en escalones, como «10+2+EXPO» o «EXPOSITOR COMBINADO 20+4 + 2 TESTERS». Si escribes algo aquí, la etiqueta de la lámina pone este texto y no los escalones. Déjalo vacío para usar los escalones.')}</label>
+      <input class="bf-texto" value="${escape(g.texto_oferta || '')}" maxlength="200" placeholder="Ej.: 10+2+EXPO" style="width:100%;padding:8px;border-radius:8px;border:1px solid #ddd;margin-bottom:12px">
+
       <label style="display:block;font-weight:600;margin:6px 0 4px">Códigos nacionales del grupo</label>
       <div class="bf-cns"></div>
       <div style="display:flex;gap:6px;align-items:center;margin:6px 0 12px;flex-wrap:wrap">
@@ -239,6 +244,7 @@ function _bfLeer($f) {
     contexto: $f.querySelector('.bf-contexto').value,
     lamina_ref: $f.querySelector('.bf-lamina').value,
     notas: $f.querySelector('.bf-notas').value,
+    texto_oferta: $f.querySelector('.bf-texto').value,
     escalones: [...$f.querySelectorAll('.bf-esc')].map(r => {
       const uds = r.querySelector('.bf-uds').value;
       const v = r.querySelector('.bf-valor').value.replace(',', '.');
@@ -258,7 +264,7 @@ function _bfPreview($f) {
     .map(e => ({ uds: parseInt(e.uds, 10), dto: Number(e.dto), regalo: parseInt(e.regalo, 10) || 0 }))
     .filter(e => e.uds > 0 && (e.regalo > 0 || (e.dto > 0 && e.dto < 100)))
     .sort((a, b) => a.uds - b.uds);
-  $f.querySelector('.bf-preview').textContent = 'Así saldrá: ' + bfOfertaTxt({ escalones: es });
+  $f.querySelector('.bf-preview').textContent = 'Así saldrá: ' + bfOfertaTxt({ escalones: es, texto_oferta: d.texto_oferta });
 }
 
 async function bfGuardar(id, btn) {
