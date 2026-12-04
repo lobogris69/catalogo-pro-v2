@@ -4,7 +4,7 @@
 // Versión visible de la app. IMPORTANTE: subirla a la vez que CACHE_VERSION en
 // sw.js (app.js y sw.js se cachean juntos en el shell del SW, así que esta
 // constante refleja la versión REALMENTE cargada, no la última del servidor).
-const APP_VERSION = 'v356 · 4 dic 2026';
+const APP_VERSION = 'v357 · 4 dic 2026';
 const API = '';
 
 // ============================================================================
@@ -5365,7 +5365,7 @@ function pintarEtiquetaNueva() {
     const p = add('etq-pildora', x, y, forma ? w : _anchoMaxPildora(r, [...(E.pildoras || []), ...(E.ofertas || [])]), h);
     if (forma) p.style.justifyContent = 'center';
     const s = document.createElement('span');
-    s.textContent = (r.campo === 'pvpr' ? 'PVPR ' : 'PVL ') + _etqEur(val);
+    s.textContent = (r.campo === 'pvpr' || r.rotulo_pvpr ? 'PVPR ' : 'PVL ') + _etqEur(val); // v357 SCR: PVPR guardado en el PVL
     s.style.fontSize = px(E.tam_pildora * 0.78);
     p.appendChild(s);
     pintadas.push({ r, p, s });

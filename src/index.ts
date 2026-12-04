@@ -1520,6 +1520,9 @@ async function initDB(): Promise<void> {
       ALTER TABLE lamina_recuadro ADD COLUMN IF NOT EXISTS en_forma BOOLEAN NOT NULL DEFAULT FALSE;
       -- v355 precio de la UNIDAD de un expositor que no existe suelto en Sage: precio del expositor / divisor.
       ALTER TABLE lamina_recuadro ADD COLUMN IF NOT EXISTS divisor INTEGER;
+      -- v357 marcas que venden a PVP con bonificación n+n (SCR): Sage guarda el PVPR en el campo
+      --   del PVL. La píldora toma ese número y lo rotula «PVPR».
+      ALTER TABLE lamina_recuadro ADD COLUMN IF NOT EXISTS rotulo_pvpr BOOLEAN NOT NULL DEFAULT FALSE;
 
       -- ===== F4 precios dinamicos: OFERTAS / CAMPANAS (ventana inicio-fin) =====
       -- La empresa define ofertas EN LA APP (no vienen de Sage). A diferencia del precio
@@ -2118,7 +2121,7 @@ app.get('/api/health', async (_req, res) => {
       // Marca del build: se sube A MANO en cada cambio de BACKEND. Sin esto no hay
       // forma de saber si Railway ya sirve el codigo nuevo (el APP_VERSION del
       // frontend solo delata los cambios de app.js) y se acaba depurando a ciegas.
-      build: 'v356-tapa-redonda-4dic',
+      build: 'v357-rotulo-pvpr-4dic',
       service: 'CatalogPRO v2',
       db_ms: Date.now() - t0,
       uptime_s: Math.round(process.uptime()),
@@ -10755,7 +10758,7 @@ function _valorPildora(r: any, val: any): number | null {
 // Posiciones y datos de la etiqueta de una lámina (lo comparten el visor y el PDF).
 async function _cargarEtiquetaLamina(sheetId: number): Promise<{ tam_pildora: number; pildoras: any[]; ofertas: any[]; bloques: any[]; zonas_baja: any[]; datos: Record<number, any>; tablas: any[] }> {
     const todos = (await pool.query(
-      `SELECT id, product_id, campo, x, y, ancho, alto, tam_rel, color_fondo, en_forma, divisor FROM lamina_recuadro
+      `SELECT id, product_id, campo, x, y, ancho, alto, tam_rel, color_fondo, en_forma, divisor, rotulo_pvpr FROM lamina_recuadro
         WHERE sheet_id = $1 AND activo AND campo IN ('pvf','pvpr','oferta') ORDER BY id`, [sheetId])).rows;
     // v352 los recuadros 'oferta' son el hueco de la oferta impresa (píldora granate de VCS).
     const rec = todos.filter((r: any) => r.campo !== 'oferta');
@@ -10970,7 +10973,7 @@ function _disenoEtiqueta(E: any, pageW: number, pageH: number): PrimEtq[] {
     const d = D[r.product_id];
     if (!d || d.baja) return null;
     const val = _valorPildora(r, r.campo === 'pvpr' ? d.pvpr : d.pvl);
-    return val == null ? null : (r.campo === 'pvpr' ? 'PVPR ' : 'PVL ') + eur(val);
+    return val == null ? null : (r.campo === 'pvpr' || r.rotulo_pvpr ? 'PVPR ' : 'PVL ') + eur(val);
   };
   const pintables = (E.pildoras || []).filter((r: any) => !enTabla(r) && !conBloque.has(Number(r.product_id)) && txtPildora(r));
   const factorPropio = new Map<any, number>();
@@ -11003,7 +11006,7 @@ function _disenoEtiqueta(E: any, pageW: number, pageH: number): PrimEtq[] {
     const val = _valorPildora(r, r.campo === 'pvpr' ? d.pvpr : d.pvl);
     if (val == null) continue;
     tapaR();
-    const txt = (r.campo === 'pvpr' ? 'PVPR ' : 'PVL ') + eur(val);
+    const txt = (r.campo === 'pvpr' || r.rotulo_pvpr ? 'PVPR ' : 'PVL ') + eur(val);
     // No pasa de su hueco (ver _anchoMaxPildora) y toda su columna va al mismo tamaño.
     const fs = fsBase * factorColumna(r);
     const pw = _anchoTextoEtq(txt, fs, true) + fs * 0.9, ph = fs * 1.31;
