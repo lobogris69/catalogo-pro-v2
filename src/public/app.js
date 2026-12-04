@@ -5249,6 +5249,19 @@ function _rellenarBloqueEtiqueta(div, b, d) {
   div.innerHTML = h.join('');
 }
 
+// Ancho máximo (en %) de una píldora: 1,4 veces su recuadro, sin pasar del borde ni del
+// comienzo del siguiente precio de la misma fila. Misma regla que el PDF (index.ts).
+function _anchoMaxPildora(r, todas) {
+  const x = Number(r.x), y = Number(r.y), h = Number(r.alto);
+  let lim = Math.min(x + Number(r.ancho) * 1.4, 100);
+  todas.forEach(o => {
+    if (o === r) return;
+    const ox = Number(o.x), oy = Number(o.y), oh = Number(o.alto);
+    if (ox > x + 0.01 && oy < y + h && oy + oh > y) lim = Math.min(lim, ox - 0.3);
+  });
+  return Math.max(Number(r.ancho), lim - x);
+}
+
 function pintarEtiquetaNueva() {
   const capa = document.getElementById('visor-etiqueta-capa');
   const viejos = document.getElementById('visor-recuadros-capa');
@@ -5288,7 +5301,7 @@ function pintarEtiquetaNueva() {
     const val = r.campo === 'pvpr' ? d.pvpr : d.pvl;
     if (val == null) return; // sin precio: mejor el impreso que un hueco
     add('etq-tapa', x, y, w, h, r.color_fondo || '#fff');
-    const p = add('etq-pildora', x, y, w * 1.4, h);
+    const p = add('etq-pildora', x, y, _anchoMaxPildora(r, E.pildoras || []), h);
     const s = document.createElement('span');
     s.textContent = (r.campo === 'pvpr' ? 'PVPR ' : 'PVL ') + _etqEur(val);
     s.style.fontSize = px(E.tam_pildora * 0.78);

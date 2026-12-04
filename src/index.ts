@@ -10752,6 +10752,20 @@ function _verPruebaEtiqueta(req: AuthRequest): boolean {
   return esAdmin && String((req.query as any)?.etiqueta || '') === '1';
 }
 
+// Ancho máximo (en % de la lámina) de una píldora: 1,4 veces su recuadro, sin pasar del
+// borde de la hoja ni del comienzo del siguiente precio de la misma fila. La misma regla
+// está en el visor (app.js, _anchoMaxPildora).
+function _anchoMaxPildora(r: any, todas: any[]): number {
+  const x = Number(r.x), y = Number(r.y), h = Number(r.alto);
+  let lim = Math.min(x + Number(r.ancho) * 1.4, 100);
+  for (const o of todas) {
+    if (o === r) continue;
+    const ox = Number(o.x), oy = Number(o.y), oh = Number(o.alto);
+    if (ox > x + 0.01 && oy < y + h && oy + oh > y) lim = Math.min(lim, ox - 0.3);
+  }
+  return Math.max(Number(r.ancho), lim - x);
+}
+
 // Dibuja la etiqueta encima de la lámina ya pintada en la página (0,0 → pageW×pageH), en
 // VECTOR: el texto sale nítido a cualquier zoom. Copia el dibujo del visor (styles.css .etq-*).
 function _pintarEtiquetaPdf(doc: any, E: any, pageW: number, pageH: number): void {
@@ -10792,7 +10806,7 @@ function _pintarEtiquetaPdf(doc: any, E: any, pageW: number, pageH: number): voi
     doc.font('Helvetica-Bold').fontSize(fs);
     // La píldora no pasa de 1,4 veces el recuadro (lo mismo que el visor): si no cabe, se
     // encoge la letra. Si no, en láminas de precios grandes se pisaban unas a otras.
-    const maxW = X(w * 1.4);
+    const maxW = X(_anchoMaxPildora(r, E.pildoras || []));
     const pw0 = doc.widthOfString(txt) + fs * 0.9;
     if (pw0 > maxW) { fs = fs * maxW / pw0; doc.fontSize(fs); }
     const tw = doc.widthOfString(txt);
