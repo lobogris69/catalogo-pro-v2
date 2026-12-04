@@ -2109,7 +2109,7 @@ app.get('/api/health', async (_req, res) => {
       // Marca del build: se sube A MANO en cada cambio de BACKEND. Sin esto no hay
       // forma de saber si Railway ya sirve el codigo nuevo (el APP_VERSION del
       // frontend solo delata los cambios de app.js) y se acaba depurando a ciegas.
-      build: 'v350-lotes-expositor-vivos-4dic',
+      build: 'v351-pildoras-por-columna-4dic',
       service: 'CatalogPRO v2',
       db_ms: Date.now() - t0,
       uptime_s: Math.round(process.uptime()),
@@ -10922,6 +10922,26 @@ function _disenoEtiqueta(E: any, pageW: number, pageH: number): PrimEtq[] {
   }
   const enTabla = (r: any) => _dentroDeTablaEtq(r, E.tablas || []);
   // 1) PÍLDORAS
+  // Tamaño: la letra base es la misma en toda la lámina, pero la que no cabe en su hueco se
+  // encoge. Para que una columna no salga desigual (la 1.ª fila más grande porque su recuadro
+  // se marcó más ancho — Essity lámina 7, 4-dic), toda la COLUMNA usa el menor de sus factores.
+  const fsBase = pt(E.tam_pildora * 0.78);
+  const txtPildora = (r: any): string | null => {
+    const d = D[r.product_id];
+    if (!d || d.baja) return null;
+    const val = r.campo === 'pvpr' ? d.pvpr : d.pvl;
+    return val == null ? null : (r.campo === 'pvpr' ? 'PVPR ' : 'PVL ') + eur(val);
+  };
+  const pintables = (E.pildoras || []).filter((r: any) => !enTabla(r) && !conBloque.has(Number(r.product_id)) && txtPildora(r));
+  const factorPropio = new Map<any, number>();
+  for (const r of pintables) {
+    const maxW = X(_anchoMaxPildora(r, E.pildoras || []));
+    const pw0 = _anchoTextoEtq(txtPildora(r)!, fsBase, true) + fsBase * 0.9;
+    factorPropio.set(r, Math.min(1, maxW / pw0));
+  }
+  const factorColumna = (r: any) => Math.min(...pintables
+    .filter((o: any) => Math.abs(Number(o.x) - Number(r.x)) < 1.5)
+    .map((o: any) => factorPropio.get(o) ?? 1));
   for (const r of (E.pildoras || [])) {
     if (enTabla(r)) continue;
     const x = Number(r.x), y = Number(r.y) - Number(r.alto) * 0.12, w = Number(r.ancho) * 1.15, h = Number(r.alto) * 1.25;
@@ -10931,13 +10951,9 @@ function _disenoEtiqueta(E: any, pageW: number, pageH: number): PrimEtq[] {
     const val = r.campo === 'pvpr' ? d.pvpr : d.pvl;
     if (val == null) continue;
     tapa(x, y, w, h, r.color_fondo);
-    let fs = pt(E.tam_pildora * 0.78);
     const txt = (r.campo === 'pvpr' ? 'PVPR ' : 'PVL ') + eur(val);
-    // No pasa de su hueco (ver _anchoMaxPildora): si no cabe, letra más pequeña. Si no, en
-    // láminas de precios grandes se pisaban unas a otras.
-    const maxW = X(_anchoMaxPildora(r, E.pildoras || []));
-    const pw0 = _anchoTextoEtq(txt, fs, true) + fs * 0.9;
-    if (pw0 > maxW) fs = fs * maxW / pw0;
+    // No pasa de su hueco (ver _anchoMaxPildora) y toda su columna va al mismo tamaño.
+    const fs = fsBase * factorColumna(r);
     const pw = _anchoTextoEtq(txt, fs, true) + fs * 0.9, ph = fs * 1.31;
     const px = X(x), py = Y(y) + Y(h) / 2 - ph / 2, o = fs * 0.08;
     P.push({ t: 'rect', x: px - o, y: py - o, w: pw + 2 * o, h: ph + 2 * o, r: fs * 0.45 + o, fill: '#ffffff' });

@@ -4,7 +4,7 @@
 // Versión visible de la app. IMPORTANTE: subirla a la vez que CACHE_VERSION en
 // sw.js (app.js y sw.js se cachean juntos en el shell del SW, así que esta
 // constante refleja la versión REALMENTE cargada, no la última del servidor).
-const APP_VERSION = 'v350 · 4 dic 2026';
+const APP_VERSION = 'v351 · 4 dic 2026';
 const API = '';
 
 // ============================================================================
@@ -5336,6 +5336,7 @@ function pintarEtiquetaNueva() {
   });
   // 1) PÍLDORAS sobre cada precio impreso (tamaño único por lámina = la mediana). Dentro del
   //    hueco de una tabla viva no: la tabla ya trae ese precio.
+  const pintadas = [];
   (E.pildoras || []).forEach(r => {
     if (_dentroDeTablaEtq(r, tablas)) return;
     const d = D[r.product_id];
@@ -5351,10 +5352,15 @@ function pintarEtiquetaNueva() {
     s.textContent = (r.campo === 'pvpr' ? 'PVPR ' : 'PVL ') + _etqEur(val);
     s.style.fontSize = px(E.tam_pildora * 0.78);
     p.appendChild(s);
-    // No pasa de su hueco (1,4 veces el recuadro): si no cabe, letra más pequeña. Con precios
-    // impresos grandes las píldoras se pisaban unas a otras (lámina de bolsas, 4-dic).
-    const maxW = p.clientWidth, sw = s.offsetWidth;
-    if (maxW > 0 && sw > maxW) s.style.fontSize = (parseFloat(s.style.fontSize) * maxW / sw).toFixed(1) + 'px';
+    pintadas.push({ r, p, s });
+  });
+  // No pasa de su hueco: si no cabe, letra más pequeña (lámina de bolsas, 4-dic). Y toda la
+  // COLUMNA al mismo tamaño, el menor (Essity lámina 7: la 1.ª fila salía más grande). Misma
+  // regla que el PDF (_disenoEtiqueta).
+  const fac = pintadas.map(q => { const mw = q.p.clientWidth, sw = q.s.offsetWidth; return (mw > 0 && sw > mw) ? mw / sw : 1; });
+  pintadas.forEach((q, i) => {
+    const f = Math.min(...pintadas.map((o, j) => Math.abs(Number(o.r.x) - Number(q.r.x)) < 1.5 ? fac[j] : 1));
+    if (f < 1) q.s.style.fontSize = (parseFloat(q.s.style.fontSize) * f).toFixed(1) + 'px';
   });
   // 2) BLOQUES completos (CN, PVL, PVPR, oferta, IVA) con sus tapas.
   (E.bloques || []).forEach(b => {
