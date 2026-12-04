@@ -4,7 +4,7 @@
 // Versión visible de la app. IMPORTANTE: subirla a la vez que CACHE_VERSION en
 // sw.js (app.js y sw.js se cachean juntos en el shell del SW, así que esta
 // constante refleja la versión REALMENTE cargada, no la última del servidor).
-const APP_VERSION = 'v354 · 4 dic 2026';
+const APP_VERSION = 'v355 · 4 dic 2026';
 const API = '';
 
 // ============================================================================
@@ -5119,6 +5119,7 @@ function _formatearPrecioRecuadro(rec, pr) {
   if (rec.campo === 'pvf') val = pr.pvf;
   else if (rec.campo === 'pvpr') val = pr.pvpr;
   if (val == null || val === '') return null;
+  if (Number(rec.divisor) > 1) val = Math.round(Number(val) / Number(rec.divisor) * 100) / 100; // v355
   const dec = (rec.decimales == null) ? 2 : rec.decimales;
   let s = Number(val).toFixed(dec);
   if (rec.sep_decimal === ',' || rec.sep_decimal == null) s = s.replace('.', ',');
@@ -5354,7 +5355,9 @@ function pintarEtiquetaNueva() {
     };
     if (conBloque.has(Number(r.product_id))) { tapaR(); return; }
     if (!d || d.baja) return; // de baja: lo tapa la banda; sin datos: queda el impreso
-    const val = r.campo === 'pvpr' ? d.pvpr : d.pvl;
+    // v355 con divisor: unidad de un expositor que no está suelta en Sage = expositor / unidades.
+    let val = r.campo === 'pvpr' ? d.pvpr : d.pvl;
+    if (val != null && Number(r.divisor) > 1) val = Math.round(Number(val) / Number(r.divisor) * 100) / 100;
     if (val == null) return; // sin precio: mejor el impreso que un hueco
     tapaR();
     const p = add('etq-pildora', x, y, forma ? w : _anchoMaxPildora(r, [...(E.pildoras || []), ...(E.ofertas || [])]), h);

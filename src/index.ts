@@ -1518,6 +1518,8 @@ async function initDB(): Promise<void> {
       -- v354 precio «de diseño» dentro de una forma (círculo rojo de la lámina 3 de Lomhifar): la
       -- tapa es la caja EXACTA con esquinas redondeadas (no se sale de la forma) y la píldora va centrada.
       ALTER TABLE lamina_recuadro ADD COLUMN IF NOT EXISTS en_forma BOOLEAN NOT NULL DEFAULT FALSE;
+      -- v355 precio de la UNIDAD de un expositor que no existe suelto en Sage: precio del expositor / divisor.
+      ALTER TABLE lamina_recuadro ADD COLUMN IF NOT EXISTS divisor INTEGER;
 
       -- ===== F4 precios dinamicos: OFERTAS / CAMPANAS (ventana inicio-fin) =====
       -- La empresa define ofertas EN LA APP (no vienen de Sage). A diferencia del precio
@@ -2116,7 +2118,7 @@ app.get('/api/health', async (_req, res) => {
       // Marca del build: se sube A MANO en cada cambio de BACKEND. Sin esto no hay
       // forma de saber si Railway ya sirve el codigo nuevo (el APP_VERSION del
       // frontend solo delata los cambios de app.js) y se acaba depurando a ciegas.
-      build: 'v354-precio-en-forma-4dic',
+      build: 'v355-divisor-unidad-4dic',
       service: 'CatalogPRO v2',
       db_ms: Date.now() - t0,
       uptime_s: Math.round(process.uptime()),
@@ -10741,10 +10743,19 @@ app.get('/api/sheets/:sheetId/etiqueta-nueva', verifyToken, async (req: AuthRequ
   } catch (e) { res.status(500).json({ success: false, error: (e as Error).message }); }
 });
 
+// v355 Precio que lleva una píldora: el del artículo o, con divisor (unidad de un expositor que
+// no existe suelta en Sage), el del expositor entre sus unidades. Mismo cálculo en app.js.
+function _valorPildora(r: any, val: any): number | null {
+  if (val == null || val === '') return null;
+  const n = Number(val), dv = Number(r && r.divisor) || 0;
+  if (!isFinite(n)) return null;
+  return dv > 1 ? Math.round(n / dv * 100) / 100 : n;
+}
+
 // Posiciones y datos de la etiqueta de una lámina (lo comparten el visor y el PDF).
 async function _cargarEtiquetaLamina(sheetId: number): Promise<{ tam_pildora: number; pildoras: any[]; ofertas: any[]; bloques: any[]; zonas_baja: any[]; datos: Record<number, any>; tablas: any[] }> {
     const todos = (await pool.query(
-      `SELECT id, product_id, campo, x, y, ancho, alto, tam_rel, color_fondo, en_forma FROM lamina_recuadro
+      `SELECT id, product_id, campo, x, y, ancho, alto, tam_rel, color_fondo, en_forma, divisor FROM lamina_recuadro
         WHERE sheet_id = $1 AND activo AND campo IN ('pvf','pvpr','oferta') ORDER BY id`, [sheetId])).rows;
     // v352 los recuadros 'oferta' son el hueco de la oferta impresa (píldora granate de VCS).
     const rec = todos.filter((r: any) => r.campo !== 'oferta');
@@ -10958,7 +10969,7 @@ function _disenoEtiqueta(E: any, pageW: number, pageH: number): PrimEtq[] {
   const txtPildora = (r: any): string | null => {
     const d = D[r.product_id];
     if (!d || d.baja) return null;
-    const val = r.campo === 'pvpr' ? d.pvpr : d.pvl;
+    const val = _valorPildora(r, r.campo === 'pvpr' ? d.pvpr : d.pvl);
     return val == null ? null : (r.campo === 'pvpr' ? 'PVPR ' : 'PVL ') + eur(val);
   };
   const pintables = (E.pildoras || []).filter((r: any) => !enTabla(r) && !conBloque.has(Number(r.product_id)) && txtPildora(r));
@@ -10987,7 +10998,7 @@ function _disenoEtiqueta(E: any, pageW: number, pageH: number): PrimEtq[] {
     if (conBloque.has(Number(r.product_id))) { tapaR(); continue; }
     const d = D[r.product_id];
     if (!d || d.baja) continue;
-    const val = r.campo === 'pvpr' ? d.pvpr : d.pvl;
+    const val = _valorPildora(r, r.campo === 'pvpr' ? d.pvpr : d.pvl);
     if (val == null) continue;
     tapaR();
     const txt = (r.campo === 'pvpr' ? 'PVPR ' : 'PVL ') + eur(val);
@@ -11747,7 +11758,7 @@ async function recomponerLaminaHoy(sheetId: number, tarifa: number, sinRecuadros
   for (const rec of recs) {
     if (dentroDeTabla(rec)) continue;   // esa zona la cubre una tabla de expositor
     const pr = rec.product_id ? precios[rec.product_id] : null; if (!pr) continue;
-    const val = rec.campo === 'pvpr' ? pr.pvpr : pr.pvf; if (val == null) continue;
+    const val = _valorPildora(rec, rec.campo === 'pvpr' ? pr.pvpr : pr.pvf); if (val == null) continue;
     const txt = fmt(Number(val), rec);
     const dY = rec.alto / 100 * H * 0.12;
     const x = rec.x / 100 * W, y = rec.y / 100 * H - dY;
