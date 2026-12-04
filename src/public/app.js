@@ -4,7 +4,7 @@
 // Versión visible de la app. IMPORTANTE: subirla a la vez que CACHE_VERSION en
 // sw.js (app.js y sw.js se cachean juntos en el shell del SW, así que esta
 // constante refleja la versión REALMENTE cargada, no la última del servidor).
-const APP_VERSION = 'v357 · 4 dic 2026';
+const APP_VERSION = 'v358 · 4 dic 2026';
 const API = '';
 
 // ============================================================================
@@ -93,8 +93,46 @@ function nombreEfectivo() {
   return user ? user.name : '';
 }
 
-// Cerrojo para no repetir el aviso de "sesión caducada" una vez por petición fallida.
-let _sesionCaducadaAvisada = false;
+// SESIÓN CADUCADA: UN SOLO AVISO Y DIRECTO A LA CONTRASEÑA (4 dic 2026).
+// Fernando: al caducar la sesión el aviso salía MUCHAS veces seguidas. Ya había un
+// cerrojo para el alert propio, pero la causa real era otra: cada pantalla captura el
+// error de su petición y lo enseña con su propio alert('Error: ' + e.message), así
+// que con 5 peticiones en vuelo salían 5 avisos «Sesión caducada». Y logout() volvía
+// a abrir el cerrojo, con lo que las respuestas que llegaban detrás repetían el ciclo.
+// Ahora:
+//   · ningún alert: la pantalla de entrar sale con el aviso escrito dentro y el
+//     cursor en la contraseña (el email ya puesto);
+//   · solo cierra la sesión el 401 del token que está en uso; los 401 de peticiones
+//     que salieron con un token viejo no hacen nada (no pueden echar a quien acaba de
+//     volver a entrar);
+//   · el error que reciben las pantallas lleva el texto _MSG_SESION_CADUCADA y el
+//     filtro de alert de abajo lo calla: nunca hay que enseñarlo, ya lo dice el login.
+// Las peticiones NO se quedan colgadas (siguen fallando): así la sincronización de
+// visitas sin línea suelta su cerrojo y lo deja todo pendiente para la próxima vez.
+const _MSG_SESION_CADUCADA = 'Sesión caducada';
+let _avisoLogin = '';     // texto que renderLogin enseña hasta que se vuelve a entrar
+let _emailLogin = '';     // email con el que rellenar el login tras caducar
+(function () {
+  const alertOriginal = window.alert.bind(window);
+  window.alert = function (msg) {
+    if (String(msg == null ? '' : msg).indexOf(_MSG_SESION_CADUCADA) !== -1) return;
+    return alertOriginal(msg);
+  };
+})();
+function _sesionCaducada() {
+  _emailLogin = (user && user.email) || '';
+  _avisoLogin = 'Tu sesión ha caducado. Escribe tu contraseña para seguir.';
+  // Limpieza YA (token = null): las demás respuestas 401 de esta tanda ven que su
+  // token ya no es el actual y no repiten nada. El pintado del login va después de
+  // que las pantallas hayan procesado su error, para que ninguna lo pise.
+  localStorage.removeItem('cpv2_token');
+  localStorage.removeItem('cpv2_user');
+  localStorage.removeItem('cpv2_impersonate');
+  token = null;
+  user = null;
+  impersonating = null;
+  setTimeout(() => { if (!token) logout(); }, 0);
+}
 
 // Cuando se despliega una versión nueva, el servidor se reinicia unos segundos y
 // TODO lo que se pulse en ese hueco falla (502/503/504 de Railway, o la petición
@@ -162,25 +200,24 @@ function api(endpoint, options = {}) {
   // haber llegado igualmente al servidor: reintentarlo crearía la cosa dos veces.
   const metodo = (options.method || 'GET').toUpperCase();
   const sePuedeReintentar = metodo === 'GET';
+  const tokenEnviado = token;
+  const esLogin = endpoint.indexOf('/api/auth/login') === 0;
 
   const lanzar = () => fetch(API + endpoint, { ...options, headers })
     .then(async r => {
       const data = await r.json().catch(() => ({}));
       if (!r.ok) {
-        // Cualquier 401 = sesión no válida/caducada → logout limpio y aviso claro,
-        // en vez de un "no autorizado" críptico en medio de cualquier pantalla.
-        if (r.status === 401) {
-          // Una pantalla lanza VARIAS peticiones a la vez, así que al caducar la
-          // sesión fallaban todas y salía un aviso por cada una (había que aceptar
-          // dos y tres veces). Con el cerrojo, se avisa UNA sola vez.
-          if (!_sesionCaducadaAvisada) {
-            _sesionCaducadaAvisada = true;
-            setTimeout(() => {
-              alert('Tu sesión ha caducado. Vuelve a iniciar sesión.');
-              logout();
-            }, 0);
-          }
-          throw new Error('Sesión caducada');
+        // 401 = sesión no válida/caducada → directo a la contraseña (ver
+        // _sesionCaducada). El 401 del propio login es «contraseña incorrecta» y
+        // sigue su camino normal (antes salía como «sesión caducada»).
+        if (r.status === 401 && !esLogin) {
+          if (tokenEnviado && tokenEnviado === token) _sesionCaducada();
+          // Red de seguridad: si algo pintó la app sin sesión, de vuelta a la contraseña.
+          else if (!token && !document.getElementById('login-form')) setTimeout(() => { if (!token) render(); }, 0);
+          const errSes = new Error(_MSG_SESION_CADUCADA);
+          errSes.status = 401;
+          errSes._sesionCaducada = true;
+          throw errSes;
         }
         if (_esCorteDeServicio(r.status)) {
           const err = new Error(data.error || _msgServidorReiniciando);
@@ -335,7 +372,6 @@ function logout() {
   window._visitaCargada = false;
   window._czInicio = false;          // al volver a entrar, cada papel aterriza en su inicio (inicio.js)
   appState.vista = 'catalogos';
-  _sesionCaducadaAvisada = false;   // al volver a entrar, el aviso puede salir otra vez
   render();
 }
 
@@ -350,6 +386,9 @@ function render() {
 
 // ===== PANTALLA LOGIN =====
 function renderLogin() {
+  // Tras caducar la sesión: aviso escrito una vez, email puesto y cursor en la contraseña.
+  const aviso = _avisoLogin;
+  const emailPrevio = _emailLogin;
   $app.innerHTML = `
     <div class="login-screen">
       <div class="login-card">
@@ -373,6 +412,13 @@ function renderLogin() {
       </div>
     </div>
   `;
+  if (aviso) {
+    document.getElementById('login-error').innerHTML = `<div class="error-msg" id="login-aviso-caducada">${escape(aviso)}</div>`;
+  }
+  if (emailPrevio) {
+    document.getElementById('login-email').value = emailPrevio;
+    try { document.getElementById('login-password').focus(); } catch (_) {}
+  }
   document.getElementById('login-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     const email = document.getElementById('login-email').value.trim();
@@ -383,6 +429,7 @@ function renderLogin() {
       user = r.user;
       localStorage.setItem('cpv2_token', token);
       localStorage.setItem('cpv2_user', JSON.stringify(user));
+      _avisoLogin = '';   // ya ha vuelto a entrar: el aviso de caducada no se repite
       render();
     } catch (err) {
       document.getElementById('login-error').innerHTML = `<div class="error-msg">${escape(err.message)}</div>`;
@@ -496,6 +543,9 @@ async function renderApp() {
     // Con retraso para no competir con la primera pantalla.
     setTimeout(_prepararOfflineComercial, 15000);
   }
+  // Si mientras esperábamos arriba la sesión resultó caducada (401), no se pinta la app
+  // encima de la pantalla de entrar: se queda la contraseña (ver _sesionCaducada).
+  if (!token || !user) { render(); return; }
 
   // Primera pantalla tras entrar: el comercial a «Hoy», el admin a «Resumen» (inicio.js).
   // Se decide ANTES de pintar el menú (si se hacía en el router, quedaba marcada la pestaña
