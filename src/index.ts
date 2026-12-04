@@ -2109,7 +2109,7 @@ app.get('/api/health', async (_req, res) => {
       // Marca del build: se sube A MANO en cada cambio de BACKEND. Sin esto no hay
       // forma de saber si Railway ya sirve el codigo nuevo (el APP_VERSION del
       // frontend solo delata los cambios de app.js) y se acaba depurando a ciegas.
-      build: 'v347-editor-bloques-4dic',
+      build: 'v348-etiqueta-pdf-4dic',
       service: 'CatalogPRO v2',
       db_ms: Date.now() - t0,
       uptime_s: Math.round(process.uptime()),
@@ -2953,7 +2953,7 @@ function nombreFicheroSeguro(s: string): string {
 // 'whatsapp' = más ligera aún (900 px, JPEG 60): el canal oficial de WhatsApp (Twilio) admite 20 MB por archivo y el
 // maestro en 'pequena' pesa 37 MB. Medido 28-oct sobre 24 láminas reales: ~49 KB/lámina → maestro ≈ 16 MB, y los
 // textos pequeños (CN, EAN, P.V.L.) se siguen leyendo.
-async function generarPdfCatalogoStream(catalog: any, sheets: any[], destStream: any, calidad: 'alta' | 'pequena' | 'whatsapp' = 'alta', onProgress?: (hechas: number) => void): Promise<void> {
+async function generarPdfCatalogoStream(catalog: any, sheets: any[], destStream: any, calidad: 'alta' | 'pequena' | 'whatsapp' = 'alta', onProgress?: (hechas: number) => void, verPruebaEtiqueta = false): Promise<void> {
   const fs = require('fs');
   const sharp = require('sharp');
   const path = require('path');
@@ -3055,6 +3055,11 @@ async function generarPdfCatalogoStream(catalog: any, sheets: any[], destStream:
         }
         doc.addPage({ size: [pageW, pageH], margin: 0 });
         doc.image(imgPath, 0, 0, { width: pageW, height: pageH });
+        // v348: la ETIQUETA NUEVA encima, si el catálogo la tiene activa (o el admin la prueba).
+        try {
+          const E = await _etiquetaPdfSiToca(Number(sheet.id), verPruebaEtiqueta);
+          if (E) _pintarEtiquetaPdf(doc, E, pageW, pageH);
+        } catch (e: any) { console.warn('[PDF] Etiqueta de la lámina ' + sheet.id + ':', e.message); }
       } catch (err) {
         console.error('[PDF] Error añadiendo lámina ' + sheet.id + ':', (err as Error).message);
       }
@@ -3189,7 +3194,7 @@ app.get('/api/catalogs/:id/download-pdf', verifyTokenDescarga, async (req: AuthR
     // Cabeceras YA: el navegador abre la descarga al instante (y el proxy ve respuesta),
     // aunque el PDF de un catálogo grande tarde casi un minuto en completarse.
     res.flushHeaders();
-    await generarPdfCatalogoStream(catalog, laminas, res, calidad);
+    await generarPdfCatalogoStream(catalog, laminas, res, calidad, undefined, _verPruebaEtiqueta(req));
   } catch (e) {
     if (!res.headersSent) {
       res.status(500).json({ success: false, error: (e as Error).message });
@@ -10704,6 +10709,16 @@ app.get('/api/sheets/:sheetId/etiqueta-nueva', verifyToken, async (req: AuthRequ
     const s = sh.rows[0];
     const esAdmin = (req.user as any)?.role === 'admin' || !!(req.user as any)?._realAdminId;
     if (s.estado !== 'activa' && !esAdmin) { res.json({ success: true, estado: s.estado, visible: false }); return; }
+    const E = await _cargarEtiquetaLamina(sheetId);
+    res.json({
+      success: true, visible: true, estado: s.estado, catalog_id: s.catalog_id,
+      revisada_at: s.etiqueta_revisada_at, revisada_por: s.etiqueta_revisada_por, ...E
+    });
+  } catch (e) { res.status(500).json({ success: false, error: (e as Error).message }); }
+});
+
+// Posiciones y datos de la etiqueta de una lámina (lo comparten el visor y el PDF).
+async function _cargarEtiquetaLamina(sheetId: number): Promise<{ tam_pildora: number; pildoras: any[]; bloques: any[]; zonas_baja: any[]; datos: Record<number, any> }> {
     const rec = (await pool.query(
       `SELECT id, product_id, campo, x, y, ancho, alto, tam_rel, color_fondo FROM lamina_recuadro
         WHERE sheet_id = $1 AND activo AND campo IN ('pvf','pvpr') ORDER BY id`, [sheetId])).rows;
@@ -10718,13 +10733,128 @@ app.get('/api/sheets/:sheetId/etiqueta-nueva', verifyToken, async (req: AuthRequ
     // Tamano UNICO por lamina (la mediana): los recuadros se marcaron a mano y miden distinto.
     const tams = rec.map((r: any) => Number(r.tam_rel)).filter((n: number) => n > 0).sort((a: number, b: number) => a - b);
     const tamMediana = tams.length ? tams[Math.floor(tams.length / 2)] : 1.8;
-    res.json({
-      success: true, visible: true, estado: s.estado, catalog_id: s.catalog_id,
-      revisada_at: s.etiqueta_revisada_at, revisada_por: s.etiqueta_revisada_por,
-      tam_pildora: tamMediana, pildoras: rec, bloques: blq, zonas_baja: zonasBaja, datos
+    return { tam_pildora: tamMediana, pildoras: rec, bloques: blq, zonas_baja: zonasBaja, datos };
+}
+
+// v348 ETIQUETA EN EL PDF. ¿Lleva etiqueta esta lámina en el PDF? 'activa' = siempre;
+// 'prueba' = solo si la pide el admin con la etiqueta encendida (verPrueba). Si no, null.
+async function _etiquetaPdfSiToca(sheetId: number, verPrueba: boolean): Promise<any | null> {
+  const r = await pool.query(
+    `SELECT COALESCE(c.etiqueta_nueva,'no') AS estado FROM sheets s JOIN catalogs c ON c.id = s.catalog_id WHERE s.id = $1`, [sheetId]);
+  const estado = r.rows[0]?.estado || 'no';
+  if (!(estado === 'activa' || (estado === 'prueba' && verPrueba))) return null;
+  const E = await _cargarEtiquetaLamina(sheetId);
+  if (!E.pildoras.length && !E.bloques.length && !E.zonas_baja.length) return null;
+  return E;
+}
+function _verPruebaEtiqueta(req: AuthRequest): boolean {
+  const esAdmin = (req.user as any)?.role === 'admin' || !!(req.user as any)?._realAdminId;
+  return esAdmin && String((req.query as any)?.etiqueta || '') === '1';
+}
+
+// Dibuja la etiqueta encima de la lámina ya pintada en la página (0,0 → pageW×pageH), en
+// VECTOR: el texto sale nítido a cualquier zoom. Copia el dibujo del visor (styles.css .etq-*).
+function _pintarEtiquetaPdf(doc: any, E: any, pageW: number, pageH: number): void {
+  const MAG = '#cc007a', OSCURO = '#2b2a29';
+  // Las fuentes estándar del PDF no tienen el signo menos tipográfico.
+  const t = (s: any) => String(s ?? '').replace(/−/g, '-');
+  const X = (p: number) => Number(p) / 100 * pageW, Y = (p: number) => Number(p) / 100 * pageH;
+  const pt = (rel: number) => Number(rel) / 100 * pageW;
+  const eur = (n: number) => _fmtEurEtq(Number(n));
+  const D = E.datos || {};
+  const tapa = (x: number, y: number, w: number, h: number, color: string) => {
+    doc.save(); doc.rect(X(x), Y(y), X(w), Y(h)).fill(color || '#ffffff'); doc.restore();
+  };
+  const conBloque = new Set((E.bloques || [])
+    .filter((b: any) => b.product_id && /(^|,)(pvl|pvpr)(,|$)/.test(String(b.lineas || 'cn,pvl,pvpr,oferta,iva')))
+    .map((b: any) => Number(b.product_id)));
+  // 1) PÍLDORAS
+  for (const r of (E.pildoras || [])) {
+    const x = Number(r.x), y = Number(r.y) - Number(r.alto) * 0.12, w = Number(r.ancho) * 1.15, h = Number(r.alto) * 1.25;
+    if (conBloque.has(Number(r.product_id))) { tapa(x, y, w, h, r.color_fondo); continue; }
+    const d = D[r.product_id];
+    if (!d || d.baja) continue;
+    const val = r.campo === 'pvpr' ? d.pvpr : d.pvl;
+    if (val == null) continue;
+    tapa(x, y, w, h, r.color_fondo);
+    const fs = pt(E.tam_pildora * 0.78);
+    const txt = (r.campo === 'pvpr' ? 'PVPR ' : 'PVL ') + eur(val);
+    doc.save();
+    doc.font('Helvetica-Bold').fontSize(fs);
+    const tw = doc.widthOfString(txt);
+    const pw = tw + fs * 0.9, ph = fs * 1.31;
+    const px = X(x), py = Y(y) + Y(h) / 2 - ph / 2;
+    const o = fs * 0.08;
+    doc.roundedRect(px - o, py - o, pw + 2 * o, ph + 2 * o, fs * 0.45 + o).fill('#ffffff');
+    doc.roundedRect(px, py, pw, ph, fs * 0.45).fill(MAG);
+    doc.fillColor('#ffffff').text(txt, px + fs * 0.45, py + fs * 0.2, { lineBreak: false });
+    doc.restore();
+  }
+  // 2) BLOQUES con sus tapas
+  for (const b of (E.bloques || [])) {
+    for (const tp of (Array.isArray(b.tapar) ? b.tapar : [])) tapa(tp.x, tp.y, tp.ancho, tp.alto, tp.color);
+    const d = D[b.product_id];
+    const fs = pt(Number(b.tam_rel) || 1.8);
+    const bx = X(b.x), by = Y(b.y), bw = X(b.ancho), bh = Y(b.alto);
+    const L = String(b.lineas || 'cn,pvl,pvpr,oferta,iva').split(',');
+    const solo = !!d && !d.baja && L.length === 1;
+    // Líneas: [trozos {txt, bold, color}], tamaño
+    const lineas: { partes: { s: string; bold: boolean; color: string }[]; size: number }[] = [];
+    if (!d) lineas.push({ partes: [{ s: 'Sin artículo enlazado', bold: false, color: OSCURO }], size: fs });
+    else if (d.baja) lineas.push({ partes: [{ s: 'Ya no disponible', bold: true, color: MAG }], size: fs });
+    else for (const k of L) {
+      if (k === 'nombre' && d.nombre) lineas.push({ partes: [{ s: t(d.nombre), bold: true, color: OSCURO }], size: fs * 0.85 });
+      if (k === 'cn') lineas.push({ partes: [{ s: d.cn ? 'C.N. ' + d.cn : 'C.N. en alta', bold: true, color: OSCURO }], size: fs });
+      if (k === 'pvl' && d.pvl != null) lineas.push({ partes: [{ s: 'PVL ', bold: false, color: OSCURO }, { s: eur(d.pvl), bold: true, color: MAG }], size: fs });
+      if (k === 'pvpr' && d.pvpr != null) lineas.push({ partes: [{ s: 'PVPR ', bold: false, color: OSCURO }, { s: eur(d.pvpr), bold: true, color: MAG }], size: fs });
+      if (k === 'oferta' && d.oferta) lineas.push({ partes: [{ s: 'OFERTA: ' + t(d.oferta), bold: true, color: MAG }], size: fs });
+      if (k === 'iva' && d.iva != null) lineas.push({ partes: [{ s: 'IVA ' + String(d.iva).replace('.', ',') + ' %', bold: false, color: '#6b7280' }], size: fs * 0.72 });
+    }
+    const padX = solo ? 0 : fs * 0.5, padY = solo ? 0 : fs * 0.3, gap = fs * 0.12;
+    const innerW = Math.max(1, bw - 2 * padX);
+    doc.save();
+    // Fondo blanco y marco magenta (sin marco si es de una sola línea, como en el visor).
+    if (solo) doc.rect(bx, by, bw, bh).fill('#ffffff');
+    else {
+      const lw = fs * 0.12;
+      doc.roundedRect(bx + lw / 2, by + lw / 2, bw - lw, bh - lw, fs * 0.5).lineWidth(lw).fillAndStroke('#ffffff', MAG);
+    }
+    doc.rect(bx, by, bw, bh).clip();
+    // Alto de cada línea (puede partirse en varias si no cabe a lo ancho).
+    const altos = lineas.map(l => {
+      doc.font(l.partes.some(p => p.bold) && l.partes.length === 1 ? 'Helvetica-Bold' : 'Helvetica').fontSize(l.size);
+      return doc.heightOfString(l.partes.map(p => p.s).join(''), { width: innerW, lineGap: 0 });
     });
-  } catch (e) { res.status(500).json({ success: false, error: (e as Error).message }); }
-});
+    const total = altos.reduce((a, b2) => a + b2, 0) + gap * Math.max(0, lineas.length - 1);
+    let cy = by + Math.max(padY, (bh - total) / 2);
+    lineas.forEach((l, i) => {
+      const opts: any = { width: innerW, lineGap: 0, align: solo ? 'center' : 'left' };
+      l.partes.forEach((p, j) => {
+        doc.font(p.bold ? 'Helvetica-Bold' : 'Helvetica').fontSize(l.size).fillColor(p.color);
+        const cont = j < l.partes.length - 1;
+        if (j === 0) doc.text(p.s, bx + padX, cy, { ...opts, continued: cont });
+        else doc.text(p.s, { ...opts, continued: cont });
+      });
+      cy += altos[i] + gap;
+    });
+    doc.restore();
+  }
+  // 3) ARTÍCULOS DE BAJA: velo blanco y banda roja girada «Ya no disponible».
+  for (const z of (E.zonas_baja || [])) {
+    const zx = X(z.x), zy = Y(z.y), zw = X(z.ancho), zh = Y(z.alto);
+    doc.save();
+    doc.rect(zx, zy, zw, zh).fillOpacity(0.72).fill('#ffffff');
+    doc.fillOpacity(1);
+    const fs = pt(2.2), txt = 'Ya no disponible';
+    doc.font('Helvetica-Bold').fontSize(fs);
+    const tw = doc.widthOfString(txt), pw = tw + fs * 1.4, ph = fs * 1.5;
+    const cx = zx + zw / 2, cyy = zy + zh / 2;
+    doc.rotate(-8, { origin: [cx, cyy] });
+    doc.roundedRect(cx - pw / 2, cyy - ph / 2, pw, ph, fs * 0.4).fill('#b91c1c');
+    doc.fillColor('#ffffff').text(txt, cx - tw / 2, cyy - fs * 0.5, { lineBreak: false });
+    doc.restore();
+  }
+}
 
 // POST marcar/desmarcar una lamina como revisada con la etiqueta nueva (admin real).
 app.post('/api/sheets/:sheetId/etiqueta-revisada', verifyToken, requireAdmin, async (req: AuthRequest, res: Response) => {
@@ -11280,7 +11410,7 @@ async function colorFondoLamina(abs: string, W: number, H: number, x: number, y:
   } catch { return '#ffffff'; }
 }
 
-async function recomponerLaminaHoy(sheetId: number, tarifa: number): Promise<Buffer | null> {
+async function recomponerLaminaHoy(sheetId: number, tarifa: number, sinRecuadros = false): Promise<Buffer | null> {
   const s = await pool.query('SELECT imagen_path, precios_excluida FROM sheets WHERE id=$1', [sheetId]);
   if (!s.rows.length) return null;
   const abs = resolverRutaImagen(s.rows[0].imagen_path, UPLOADS_DIR);
@@ -11291,7 +11421,8 @@ async function recomponerLaminaHoy(sheetId: number, tarifa: number): Promise<Buf
   const W = meta.width || 0, H = meta.height || 0;
   if (!W || !H) return null;
 
-  const recs = (await pool.query(
+  // Con la etiqueta nueva, sus píldoras sustituyen a la reescritura antigua de precios.
+  const recs = sinRecuadros ? [] : (await pool.query(
     `SELECT * FROM lamina_recuadro WHERE sheet_id=$1 AND activo=TRUE AND revisar=FALSE`, [sheetId])).rows;
   const zonas = (await pool.query(
     `SELECT id, product_id, x, y, ancho, alto FROM sheet_zones WHERE sheet_id=$1 AND product_id IS NOT NULL`, [sheetId])).rows;
@@ -11454,8 +11585,11 @@ app.get('/api/catalogs/:id/pdf-hoy', verifyToken, async (req: AuthRequest, res: 
     res.setHeader('Content-Disposition', `attachment; filename="${nombre}${sufijo}_precios_hoy.pdf"`);
     doc.pipe(res);
     const pageW = 595; // A4 ancho en pt
+    const verPrueba = _verPruebaEtiqueta(req);
     for (const s of laminas) {
-      const buf = await recomponerLaminaHoy(s.id, tarifa);
+      let E: any = null;
+      try { E = await _etiquetaPdfSiToca(Number(s.id), verPrueba); } catch (_) { E = null; }
+      const buf = await recomponerLaminaHoy(s.id, tarifa, !!E);
       if (!buf) continue;
       const m = await sharp(buf).metadata();
       const w = m.width || pageW, h = m.height || pageW;
@@ -11475,6 +11609,7 @@ app.get('/api/catalogs/:id/pdf-hoy', verifyToken, async (req: AuthRequest, res: 
       } catch (_) { pageImg = buf; }   // si algo falla, cae a la imagen original
       doc.addPage({ size: [pageW, pageH], margin: 0 });
       doc.image(pageImg, 0, 0, { width: pageW, height: pageH });
+      if (E) { try { _pintarEtiquetaPdf(doc, E, pageW, pageH); } catch (e2) { console.warn('[PDF-hoy] Etiqueta ' + s.id + ':', (e2 as Error).message); } }
     }
     doc.end();
   } catch (e) {
@@ -11525,7 +11660,7 @@ async function _laminasParaPdfHoy(catId: number, zonaId: number): Promise<{ nomb
   return { nombre, tipo: cat.rows[0].tipo, laminas };
 }
 // Escribe el PDF comprimido (misma compresion que el sincrono) a un stream, avisando del avance.
-async function _escribirPdfHoy(laminas: any[], tarifa: number, destStream: any, onProgress?: (h: number) => void): Promise<void> {
+async function _escribirPdfHoy(laminas: any[], tarifa: number, destStream: any, onProgress?: (h: number) => void, verPruebaEtiqueta = false): Promise<void> {
   // eslint-disable-next-line @typescript-eslint/no-var-requires
   const PDFDocument = require('pdfkit');
   const doc = new PDFDocument({ autoFirstPage: false, margin: 0 });
@@ -11533,7 +11668,9 @@ async function _escribirPdfHoy(laminas: any[], tarifa: number, destStream: any, 
   const pageW = 595;
   let hechas = 0;
   for (const s of laminas) {
-    const buf = await recomponerLaminaHoy(s.id, tarifa);
+    let E: any = null;
+    try { E = await _etiquetaPdfSiToca(Number(s.id), verPruebaEtiqueta); } catch (_) { E = null; }
+    const buf = await recomponerLaminaHoy(s.id, tarifa, !!E);
     if (buf) {
       const m = await sharp(buf).metadata();
       const w = m.width || pageW, h = m.height || pageW;
@@ -11544,6 +11681,7 @@ async function _escribirPdfHoy(laminas: any[], tarifa: number, destStream: any, 
       } catch (_) { pageImg = buf; }
       doc.addPage({ size: [pageW, pageH], margin: 0 });
       doc.image(pageImg, 0, 0, { width: pageW, height: pageH });
+      if (E) { try { _pintarEtiquetaPdf(doc, E, pageW, pageH); } catch (e2) { console.warn('[PDF-hoy] Etiqueta ' + s.id + ':', (e2 as Error).message); } }
     }
     hechas++;
     if (onProgress) onProgress(hechas);
@@ -11571,12 +11709,13 @@ app.post('/api/catalogs/:id/pdf-hoy-job', verifyToken, async (req: AuthRequest, 
       : nombreConFechaActualizado(sel.nombre, await fechaActualizadoCatalogo(catId));
     const nombreFichero = nombreBase.replace(/[^a-z0-9._-]+/gi, '_') + '_precios_hoy.pdf';
     const job: PdfHoyJob = { hechas: 0, total: sel.laminas.length, done: false, error: null, file, nombre: nombreFichero, t: Date.now() };
+    const verPruebaEtq = _verPruebaEtiqueta(req);
     pdfHoyJobs.set(jobId, job);
     res.json({ success: true, jobId, total: sel.laminas.length });
     // Trabajo pesado en segundo plano (no bloquea la respuesta ni la conexion del comercial).
     (async () => {
       try {
-        await _escribirPdfHoy(sel.laminas, tarifa, fs.createWriteStream(file), (h) => { job.hechas = h; });
+        await _escribirPdfHoy(sel.laminas, tarifa, fs.createWriteStream(file), (h) => { job.hechas = h; }, verPruebaEtq);
         job.done = true;
       } catch (e) {
         job.error = (e as Error).message; job.done = true; job.file = null;

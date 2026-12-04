@@ -4,7 +4,7 @@
 // Versión visible de la app. IMPORTANTE: subirla a la vez que CACHE_VERSION en
 // sw.js (app.js y sw.js se cachean juntos en el shell del SW, así que esta
 // constante refleja la versión REALMENTE cargada, no la última del servidor).
-const APP_VERSION = 'v347 · 4 dic 2026';
+const APP_VERSION = 'v348 · 4 dic 2026';
 const API = '';
 
 // ============================================================================
@@ -5377,7 +5377,8 @@ async function descargarPdfCatalogoHoy(catalogId, btn) {
   document.body.appendChild(modal);
   const $barra = modal.querySelector('#pdfhoy-barra'), $estado = modal.querySelector('#pdfhoy-estado');
   try {
-    const r = await api('/api/catalogs/' + catalogId + '/pdf-hoy-job?tarifa=' + _tarifaVisor(), { method: 'POST' });
+    const r = await api('/api/catalogs/' + catalogId + '/pdf-hoy-job?tarifa=' + _tarifaVisor()
+      + ((esAdminReal() && _etqVerNueva) ? '&etiqueta=1' : ''), { method: 'POST' });
     if (!r.success) throw new Error(r.error || 'No se pudo iniciar');
     const jobId = r.jobId, total = r.total || 1;
     let done = false, err = null, listo = false;
@@ -9838,7 +9839,8 @@ async function descargarPdfCalidad(catalogId, calidad, btnEl) {
   // Ver lanzarDescargaNativa() (incidencias #11/#12).
   const zonaSel = document.getElementById('dl-pdf-zona');
   const zonaId = zonaSel ? zonaSel.value : '';
-  const url = `/api/catalogs/${catalogId}/download-pdf?calidad=${calidad}` + (zonaId ? '&zona_id=' + zonaId : '');
+  const url = `/api/catalogs/${catalogId}/download-pdf?calidad=${calidad}` + (zonaId ? '&zona_id=' + zonaId : '')
+    + ((esAdminReal() && _etqVerNueva) ? '&etiqueta=1' : '');  // v348: el admin prueba la etiqueta nueva en el PDF
   lanzarDescargaNativa(url, null);
   $msg.innerHTML = `<div class="exito-msg">⬇️ Descarga lanzada. Aparecerá en las descargas del navegador con su barra de progreso; puedes cerrar esta ventana.</div>`;
   setTimeout(() => { $btns.forEach(b => { b.disabled = false; b.style.opacity = '1'; }); }, 4000);
