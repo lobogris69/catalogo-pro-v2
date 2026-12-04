@@ -4,7 +4,7 @@
 // Versión visible de la app. IMPORTANTE: subirla a la vez que CACHE_VERSION en
 // sw.js (app.js y sw.js se cachean juntos en el shell del SW, así que esta
 // constante refleja la versión REALMENTE cargada, no la última del servidor).
-const APP_VERSION = 'v352 · 4 dic 2026';
+const APP_VERSION = 'v353 · 4 dic 2026';
 const API = '';
 
 // ============================================================================
@@ -5374,7 +5374,8 @@ function pintarEtiquetaNueva() {
     const s = document.createElement('span');
     s.className = 'etq-oferta-pildora';
     s.innerHTML = '<small>OFERTA</small> ' + escape(d.oferta_pildora);
-    let fs = E.tam_pildora * 0.78 * anchoPx / 100;
+    // Letra según el alto de su hueco, como la impresa (misma regla que el PDF).
+    let fs = Math.min(caja.clientHeight * 0.55, E.tam_pildora * 0.78 * anchoPx / 100 * 1.6);
     s.style.fontSize = fs.toFixed(1) + 'px';
     const envol = document.createElement('div');   // la píldora es «inline» para que cada renglón sea una píldora
     envol.style.maxWidth = '100%';

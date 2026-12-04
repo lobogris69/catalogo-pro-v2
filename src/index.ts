@@ -2113,7 +2113,7 @@ app.get('/api/health', async (_req, res) => {
       // Marca del build: se sube A MANO en cada cambio de BACKEND. Sin esto no hay
       // forma de saber si Railway ya sirve el codigo nuevo (el APP_VERSION del
       // frontend solo delata los cambios de app.js) y se acaba depurando a ciegas.
-      build: 'v352-ofertas-etiqueta-4dic',
+      build: 'v353-ofertas-letra-hueco-4dic',
       service: 'CatalogPRO v2',
       db_ms: Date.now() - t0,
       uptime_s: Math.round(process.uptime()),
@@ -11000,9 +11000,11 @@ function _disenoEtiqueta(E: any, pageW: number, pageH: number): PrimEtq[] {
     if (!d.oferta_pildora) continue;
     const bx = X(o.x), by = Y(o.y), bw = X(o.ancho), bh = Y(o.alto);
     const partes: TrozoEtq[] = [{ s: 'OFERTA ', bold: false, color: '#ffffff' }, { s: t(d.oferta_pildora), bold: true, color: '#ffffff' }];
-    let fs = fsBase, rr = _partirLineaEtq(partes, fs, bw - fs * 0.9);
+    // Letra como la impresa: según el alto de su hueco (no la de los precios, que en láminas
+    // apretadas es muy pequeña); luego se encoge si no cabe.
+    let fs = Math.min(bh * 0.55, fsBase * 1.6), rr = _partirLineaEtq(partes, fs, bw - fs * 0.9);
     const cabe = (f: number, n: number) => n * f * 1.31 + (n - 1) * f * 0.3 <= bh + 0.5;
-    while (fs > fsBase * 0.55 && (!cabe(fs, rr.length) || rr.some(x => x.ancho + fs * 0.9 > bw + 0.5))) {
+    while (fs > fsBase * 0.5 && (!cabe(fs, rr.length) || rr.some(x => x.ancho + fs * 0.9 > bw + 0.5))) {
       fs *= 0.93; rr = _partirLineaEtq(partes, fs, bw - fs * 0.9);
     }
     const ph = fs * 1.31, gap = fs * 0.3;
