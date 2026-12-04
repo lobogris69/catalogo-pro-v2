@@ -4,7 +4,7 @@
 // Versión visible de la app. IMPORTANTE: subirla a la vez que CACHE_VERSION en
 // sw.js (app.js y sw.js se cachean juntos en el shell del SW, así que esta
 // constante refleja la versión REALMENTE cargada, no la última del servidor).
-const APP_VERSION = 'v358 · 4 dic 2026';
+const APP_VERSION = 'v359 · 4 dic 2026';
 const API = '';
 
 // ============================================================================
@@ -5163,13 +5163,29 @@ function cargarConfigPrecios() {
   return _cfgPreciosPromesa;
 }
 
+// v355/v358 Precio de una píldora con divisor (unidad de un expositor que no está suelta en Sage).
+// El PVPR de Sage del expositor puede ser el del expositor entero (se divide) o ya el de la
+// unidad (conos Silvestre: PVL 52,50 y PVPR 13,75): si solo supera al PVL de la unidad, va tal
+// cual. Mismo cálculo que _valorPildora del servidor.
+function _valorPildoraEtq(r, val, pvprSage, pvl) {
+  const dv = Number(r && r.divisor) || 0;
+  if (r && r.campo === 'pvpr' && dv > 1 && pvprSage != null && pvprSage !== '' && Number(pvprSage) > 0) {
+    const raw = Number(pvprSage), L = Number(pvl) || 0;
+    if (L > 0 && raw > L) return Math.round(raw / dv * 100) / 100;
+    if (!(L > 0) || raw > L / dv * 1.03) return raw;
+    return null;
+  }
+  if (val == null || val === '' || !isFinite(Number(val))) return null;
+  return dv > 1 ? Math.round(Number(val) / dv * 100) / 100 : Number(val);
+}
+
 function _formatearPrecioRecuadro(rec, pr) {
   if (!pr) return null;
   let val = null;
   if (rec.campo === 'pvf') val = pr.pvf;
   else if (rec.campo === 'pvpr') val = pr.pvpr;
-  if (val == null || val === '') return null;
-  if (Number(rec.divisor) > 1) val = Math.round(Number(val) / Number(rec.divisor) * 100) / 100; // v355
+  val = _valorPildoraEtq(rec, val, pr.pvpr, pr.pvf); // v355/v358
+  if (val == null) return null;
   const dec = (rec.decimales == null) ? 2 : rec.decimales;
   let s = Number(val).toFixed(dec);
   if (rec.sep_decimal === ',' || rec.sep_decimal == null) s = s.replace('.', ',');
@@ -5408,8 +5424,7 @@ function pintarEtiquetaNueva() {
     if (conBloque.has(Number(r.product_id))) { tapaR(); return; }
     if (!d || d.baja) return; // de baja: lo tapa la banda; sin datos: queda el impreso
     // v355 con divisor: unidad de un expositor que no está suelta en Sage = expositor / unidades.
-    let val = r.campo === 'pvpr' ? d.pvpr : d.pvl;
-    if (val != null && Number(r.divisor) > 1) val = Math.round(Number(val) / Number(r.divisor) * 100) / 100;
+    const val = _valorPildoraEtq(r, r.campo === 'pvpr' ? d.pvpr : d.pvl, d.pvpr_sage, d.pvl);
     if (val == null) return; // sin precio: mejor el impreso que un hueco
     tapaR();
     const p = add('etq-pildora', x, y, forma ? w : _anchoMaxPildora(r, [...(E.pildoras || []), ...(E.ofertas || [])]), h);

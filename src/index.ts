@@ -2121,7 +2121,7 @@ app.get('/api/health', async (_req, res) => {
       // Marca del build: se sube A MANO en cada cambio de BACKEND. Sin esto no hay
       // forma de saber si Railway ya sirve el codigo nuevo (el APP_VERSION del
       // frontend solo delata los cambios de app.js) y se acaba depurando a ciegas.
-      build: 'v358-sesion-caducada-4dic',
+      build: 'v359-pvpr-divisor-4dic',
       service: 'CatalogPRO v2',
       db_ms: Date.now() - t0,
       uptime_s: Math.round(process.uptime()),
@@ -10672,6 +10672,8 @@ async function datosEtiquetaNueva(productIds: number[]): Promise<Record<number, 
       avisos.push(`PVL ${_fmtEurEtq(pvl)} en Sage; la tarifa «${t.tarifa}» dice ${_fmtEurEtq(num(t.pvl)!)}`);
     // --- PVPR
     let pvpr: number | null = null; let fuentePvpr = '';
+    // v358 PVPR en bruto de Sage (sin el filtro «mayor que el PVL»): lo usan las píldoras con divisor.
+    const pvprSage: number | null = p.solo_pvl ? null : (enSage ? (num(p.precio_pvpr_1) ?? num(p.precio_pvp)) : num(p.precio_pvp));
     if (p.solo_pvl) { fuentePvpr = 'solo_pvl'; }
     else if (t && t.n_mas_n && pvl != null) { pvpr = Math.round(pvl * 2 * 100) / 100; fuentePvpr = 'n_mas_n'; }
     else {
@@ -10718,7 +10720,7 @@ async function datosEtiquetaNueva(productIds: number[]): Promise<Record<number, 
     const baja = !!p.es_baja || p.activo === false;
     if (baja) avisos.push('Dado de baja en Sage: la etiqueta dice «Ya no disponible»');
     out[p.id] = {
-      nombre: p.nombre, cn, ean: p.ean || null, pvl, pvpr, iva, oferta, oferta_pildora: ofertaPildora, baja,
+      nombre: p.nombre, cn, ean: p.ean || null, pvl, pvpr, pvpr_sage: pvprSage, iva, oferta, oferta_pildora: ofertaPildora, baja,
       fuente_pvl: fuentePvl, fuente_pvpr: fuentePvpr, n_mas_n: !!(t && t.n_mas_n), avisos
     };
   }
@@ -10748,7 +10750,18 @@ app.get('/api/sheets/:sheetId/etiqueta-nueva', verifyToken, async (req: AuthRequ
 
 // v355 Precio que lleva una píldora: el del artículo o, con divisor (unidad de un expositor que
 // no existe suelta en Sage), el del expositor entre sus unidades. Mismo cálculo en app.js.
-function _valorPildora(r: any, val: any): number | null {
+// v358 PVPR con divisor: en Sage, el campo PVPR de un expositor puede traer el de la UNIDAD
+// (conos Silvestre: PVL 52,50 del expositor y PVPR 13,75 de una caja). Por eso se mira el PVPR
+// en bruto de Sage: si supera al PVL del expositor es el del expositor entero (se divide); si
+// solo supera al PVL de la unidad, ya es el de la unidad (va tal cual); si no, no vale.
+function _valorPildora(r: any, val: any, pvprSage?: any, pvl?: any): number | null {
+  const dv0 = Number(r && r.divisor) || 0;
+  if (r && r.campo === 'pvpr' && dv0 > 1 && pvprSage != null && pvprSage !== '' && Number(pvprSage) > 0) {
+    const raw = Number(pvprSage), L = Number(pvl) || 0;
+    if (L > 0 && raw > L) return Math.round(raw / dv0 * 100) / 100;
+    if (!(L > 0) || raw > L / dv0 * 1.03) return raw;
+    return null;
+  }
   if (val == null || val === '') return null;
   const n = Number(val), dv = Number(r && r.divisor) || 0;
   if (!isFinite(n)) return null;
@@ -10972,7 +10985,7 @@ function _disenoEtiqueta(E: any, pageW: number, pageH: number): PrimEtq[] {
   const txtPildora = (r: any): string | null => {
     const d = D[r.product_id];
     if (!d || d.baja) return null;
-    const val = _valorPildora(r, r.campo === 'pvpr' ? d.pvpr : d.pvl);
+    const val = _valorPildora(r, r.campo === 'pvpr' ? d.pvpr : d.pvl, d.pvpr_sage, d.pvl);
     return val == null ? null : (r.campo === 'pvpr' || r.rotulo_pvpr ? 'PVPR ' : 'PVL ') + eur(val);
   };
   const pintables = (E.pildoras || []).filter((r: any) => !enTabla(r) && !conBloque.has(Number(r.product_id)) && txtPildora(r));
@@ -11003,7 +11016,7 @@ function _disenoEtiqueta(E: any, pageW: number, pageH: number): PrimEtq[] {
     if (conBloque.has(Number(r.product_id))) { tapaR(); continue; }
     const d = D[r.product_id];
     if (!d || d.baja) continue;
-    const val = _valorPildora(r, r.campo === 'pvpr' ? d.pvpr : d.pvl);
+    const val = _valorPildora(r, r.campo === 'pvpr' ? d.pvpr : d.pvl, d.pvpr_sage, d.pvl);
     if (val == null) continue;
     tapaR();
     const txt = (r.campo === 'pvpr' || r.rotulo_pvpr ? 'PVPR ' : 'PVL ') + eur(val);
@@ -11763,7 +11776,7 @@ async function recomponerLaminaHoy(sheetId: number, tarifa: number, sinRecuadros
   for (const rec of recs) {
     if (dentroDeTabla(rec)) continue;   // esa zona la cubre una tabla de expositor
     const pr = rec.product_id ? precios[rec.product_id] : null; if (!pr) continue;
-    const val = _valorPildora(rec, rec.campo === 'pvpr' ? pr.pvpr : pr.pvf); if (val == null) continue;
+    const val = _valorPildora(rec, rec.campo === 'pvpr' ? pr.pvpr : pr.pvf, pr.pvpr, pr.pvf); if (val == null) continue;
     const txt = fmt(Number(val), rec);
     const dY = rec.alto / 100 * H * 0.12;
     const x = rec.x / 100 * W, y = rec.y / 100 * H - dY;
