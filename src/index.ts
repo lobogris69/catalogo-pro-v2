@@ -50,7 +50,7 @@ import {
 } from './mega';
 import { generarTagsIA, resolverRutaImagen } from './ai-tags';
 import { detectarZonasIA, ultimoErrorIA, refinarRecuadroPrecio, detectarPreciosIA } from './ai-zones';
-import { parseExcelTabla, computarTabla, renderTablaExpositor, resumenExcel } from './expositor-tablas';
+import { parseExcelTabla, computarTabla, renderTablaExpositor, resumenExcel, detectarViva, vivificarTabla, cn6DeCelda } from './expositor-tablas';
 import { registrarWebPublica } from './web-publica';
 import { registrarAreaClientes } from './area-clientes';
 import { registrarPedidoClientes } from './area-clientes-pedido';
@@ -2109,7 +2109,7 @@ app.get('/api/health', async (_req, res) => {
       // Marca del build: se sube A MANO en cada cambio de BACKEND. Sin esto no hay
       // forma de saber si Railway ya sirve el codigo nuevo (el APP_VERSION del
       // frontend solo delata los cambios de app.js) y se acaba depurando a ciegas.
-      build: 'v349-etiqueta-lamina-hoy-4dic',
+      build: 'v350-lotes-expositor-vivos-4dic',
       service: 'CatalogPRO v2',
       db_ms: Date.now() - t0,
       uptime_s: Math.round(process.uptime()),
@@ -10718,7 +10718,7 @@ app.get('/api/sheets/:sheetId/etiqueta-nueva', verifyToken, async (req: AuthRequ
 });
 
 // Posiciones y datos de la etiqueta de una lámina (lo comparten el visor y el PDF).
-async function _cargarEtiquetaLamina(sheetId: number): Promise<{ tam_pildora: number; pildoras: any[]; bloques: any[]; zonas_baja: any[]; datos: Record<number, any> }> {
+async function _cargarEtiquetaLamina(sheetId: number): Promise<{ tam_pildora: number; pildoras: any[]; bloques: any[]; zonas_baja: any[]; datos: Record<number, any>; tablas: any[] }> {
     const rec = (await pool.query(
       `SELECT id, product_id, campo, x, y, ancho, alto, tam_rel, color_fondo FROM lamina_recuadro
         WHERE sheet_id = $1 AND activo AND campo IN ('pvf','pvpr') ORDER BY id`, [sheetId])).rows;
@@ -10733,7 +10733,86 @@ async function _cargarEtiquetaLamina(sheetId: number): Promise<{ tam_pildora: nu
     // Tamano UNICO por lamina (la mediana): los recuadros se marcaron a mano y miden distinto.
     const tams = rec.map((r: any) => Number(r.tam_rel)).filter((n: number) => n > 0).sort((a: number, b: number) => a - b);
     const tamMediana = tams.length ? tams[Math.floor(tams.length / 2)] : 1.8;
-    return { tam_pildora: tamMediana, pildoras: rec, bloques: blq, zonas_baja: zonasBaja, datos };
+    // v350 TABLAS VIVAS (lotes de expositor) asociadas a la lámina: van dentro de la etiqueta.
+    const tab = (await pool.query(
+      `SELECT lt.id, lt.tabla_id, lt.x, lt.y, lt.ancho, lt.alto, t.nombre, t.datos
+         FROM lamina_tabla lt JOIN expositor_tabla t ON t.id = lt.tabla_id AND t.deleted_at IS NULL
+        WHERE lt.sheet_id = $1 AND lt.activo AND lt.deleted_at IS NULL AND COALESCE((t.datos->>'viva')::boolean, FALSE)
+        ORDER BY lt.id`, [sheetId])).rows;
+    const tablas: any[] = [];
+    for (const t of tab) {
+      const { avisos } = await _vivificarConSage(t.datos);
+      tablas.push({ id: t.id, tabla_id: t.tabla_id, nombre: t.nombre, x: Number(t.x), y: Number(t.y), ancho: Number(t.ancho), alto: Number(t.alto), avisos });
+    }
+    return { tam_pildora: tamMediana, pildoras: rec, bloques: blq, zonas_baja: zonasBaja, datos, tablas };
+}
+
+// v350 PVL de Sage de los C.N. de una tabla de expositor (6 cifras, o 7 con su dígito).
+async function _pvlSagePorCn(cn6s: string[]): Promise<Record<string, { pvl: number | null; baja: boolean }>> {
+  const out: Record<string, { pvl: number | null; baja: boolean }> = {};
+  const lista = Array.from(new Set(cn6s.filter(c => /^\d{6}$/.test(c))));
+  if (!lista.length) return out;
+  const claves = lista.flatMap(c => [c, cnConControl(c) || c]);
+  const r = (await pool.query(
+    `SELECT codigo, precio_pvf_1, precio_pvf, activo, es_baja FROM products WHERE codigo = ANY($1::text[])`, [claves])).rows;
+  const num = (v: any) => (v == null || !Number.isFinite(Number(v)) || Number(v) <= 0) ? null : Number(v);
+  for (const c of lista) {
+    const cands = r.filter((p: any) => String(p.codigo).slice(0, 6) === c);
+    if (!cands.length) continue;
+    // Mejor el activo y no de baja; si no, el que haya.
+    const p = cands.find((x: any) => x.activo !== false && !x.es_baja) || cands[0];
+    out[c] = { pvl: num(p.precio_pvf_1) ?? num(p.precio_pvf), baja: !!p.es_baja || p.activo === false };
+  }
+  return out;
+}
+
+// Tabla con las cifras de HOY (PVL de Sage) si es viva; si no, tal cual.
+async function _vivificarConSage(datos: any): Promise<{ datos: any; avisos: string[] }> {
+  if (!datos || !datos.viva) return { datos, avisos: [] };
+  const cns: string[] = [];
+  for (const b of (datos.bloques || [])) {
+    const v = b.viva || detectarViva(b);
+    if (!v) continue;
+    for (const f of b.filas) if (f.tipo === 'datos') { const c = cn6DeCelda(f.celdas[v.cn]); if (c) cns.push(c); }
+  }
+  const mapa = await _pvlSagePorCn(cns);
+  return vivificarTabla(datos, (c) => mapa[c] || null);
+}
+
+// Dibuja una tabla viva para su hueco de la lámina (W×H px de la imagen original). Devuelve
+// el PNG y lo que ocupa en % de la lámina. Mismo criterio de tamaño y fondo que la montada.
+async function _pngTablaEnHueco(datos: any, abs: string, W: number, H: number, a: any): Promise<{ buf: Buffer; wRel: number; hRel: number } | null> {
+  const bx = Math.round(a.x / 100 * W), by = Math.round(a.y / 100 * H);
+  const bw = Math.round(a.ancho / 100 * W), bh = Math.round(a.alto / 100 * H);
+  if (bw < 10 || bh < 10 || bx >= W || by >= H) return null;
+  const fondo = await colorFondoLamina(abs, W, H, bx, by, bw, bh);
+  const { datos: viva } = await _vivificarConSage(datos);
+  const { buffer, width, height } = await renderTablaExpositor(viva, { width: bw, alto: bh, fondo });
+  // Nunca fuera de la lámina.
+  const maxW = Math.max(1, W - bx), maxH = Math.max(1, H - by);
+  let buf = buffer, tw = width, th = height;
+  if (tw > maxW || th > maxH) {
+    tw = Math.min(tw, maxW); th = Math.min(th, maxH);
+    buf = await sharp(buffer).extract({ left: 0, top: 0, width: tw, height: th }).png().toBuffer();
+  }
+  return { buf, wRel: tw / W * 100, hRel: th / H * 100 };
+}
+
+// Para PDF e imagen: dibuja ya las tablas vivas de E (necesita la imagen de la lámina).
+async function _prepararTablasEtiqueta(E: any, sheetId: number): Promise<void> {
+  if (!E || !E.tablas || !E.tablas.length) return;
+  const s = await pool.query('SELECT imagen_path FROM sheets WHERE id=$1', [sheetId]);
+  const abs = s.rows.length ? resolverRutaImagen(s.rows[0].imagen_path, UPLOADS_DIR) : null;
+  if (!abs || !fs.existsSync(abs)) { E.tablas = []; return; }
+  const m = await sharp(abs).metadata();
+  const W = m.width || 0, H = m.height || 0;
+  if (!W || !H) { E.tablas = []; return; }
+  const ds = (await pool.query(`SELECT id, datos FROM expositor_tabla WHERE id = ANY($1::int[])`, [E.tablas.map((t: any) => t.tabla_id)])).rows;
+  for (const t of E.tablas) {
+    const d = ds.find((x: any) => x.id === t.tabla_id);
+    try { const p = d ? await _pngTablaEnHueco(d.datos, abs, W, H, t) : null; if (p) Object.assign(t, { png: p.buf, wRel: p.wRel, hRel: p.hRel }); }
+    catch (e) { console.warn('[etiqueta] tabla viva ' + t.tabla_id + ':', (e as Error).message); }
+  }
 }
 
 // v348 ETIQUETA EN EL PDF. ¿Lleva etiqueta esta lámina en el PDF? 'activa' = siempre;
@@ -10744,7 +10823,8 @@ async function _etiquetaPdfSiToca(sheetId: number, verPrueba: boolean): Promise<
   const estado = r.rows[0]?.estado || 'no';
   if (!(estado === 'activa' || (estado === 'prueba' && verPrueba))) return null;
   const E = await _cargarEtiquetaLamina(sheetId);
-  if (!E.pildoras.length && !E.bloques.length && !E.zonas_baja.length) return null;
+  if (!E.pildoras.length && !E.bloques.length && !E.zonas_baja.length && !E.tablas.length) return null;
+  await _prepararTablasEtiqueta(E, sheetId);
   return E;
 }
 function _verPruebaEtiqueta(req: AuthRequest): boolean {
@@ -10775,7 +10855,8 @@ function _anchoMaxPildora(r: any, todas: any[]): number {
 type RotEtq = { a: number; cx: number; cy: number };
 type PrimEtq =
   | { t: 'rect'; x: number; y: number; w: number; h: number; fill: string; r?: number; stroke?: string; lw?: number; op?: number; rot?: RotEtq }
-  | { t: 'text'; x: number; y: number; s: string; size: number; bold: boolean; color: string; rot?: RotEtq };
+  | { t: 'text'; x: number; y: number; s: string; size: number; bold: boolean; color: string; rot?: RotEtq }
+  | { t: 'img'; x: number; y: number; w: number; h: number; buf: Buffer; rot?: RotEtq };
 let _medDocEtq: any = null;
 function _anchoTextoEtq(s: string, size: number, bold: boolean): number {
   if (!_medDocEtq) { const PDFK = require('pdfkit'); _medDocEtq = new PDFK({ autoFirstPage: false }); }
@@ -10812,6 +10893,12 @@ function _partirLineaEtq(partes: TrozoEtq[], size: number, maxW: number): { troz
   return renglones;
 }
 
+// ¿El centro del recuadro cae dentro del hueco de una tabla viva? (en %). Misma regla en el visor.
+function _dentroDeTablaEtq(r: any, tablas: any[]): boolean {
+  const cx = Number(r.x) + Number(r.ancho) / 2, cy = Number(r.y) + Number(r.alto) / 2;
+  return tablas.some((t: any) => cx >= t.x && cx <= t.x + t.ancho && cy >= t.y && cy <= t.y + t.alto);
+}
+
 function _disenoEtiqueta(E: any, pageW: number, pageH: number): PrimEtq[] {
   const P: PrimEtq[] = [];
   const MAG = '#cc007a', OSCURO = '#2b2a29';
@@ -10828,8 +10915,15 @@ function _disenoEtiqueta(E: any, pageW: number, pageH: number): PrimEtq[] {
   const conBloque = new Set((E.bloques || [])
     .filter((b: any) => b.product_id && /(^|,)(pvl|pvpr)(,|$)/.test(String(b.lineas || 'cn,pvl,pvpr,oferta,iva')))
     .map((b: any) => Number(b.product_id)));
+  // 0) TABLAS VIVAS de los lotes de expositor (debajo de todo). Un precio que cae dentro de
+  //    su hueco no lleva píldora: la tabla ya lo trae.
+  for (const tb of (E.tablas || [])) {
+    if (tb.png && tb.wRel > 0) P.push({ t: 'img', x: X(tb.x), y: Y(tb.y), w: X(tb.wRel), h: Y(tb.hRel), buf: tb.png });
+  }
+  const enTabla = (r: any) => _dentroDeTablaEtq(r, E.tablas || []);
   // 1) PÍLDORAS
   for (const r of (E.pildoras || [])) {
+    if (enTabla(r)) continue;
     const x = Number(r.x), y = Number(r.y) - Number(r.alto) * 0.12, w = Number(r.ancho) * 1.15, h = Number(r.alto) * 1.25;
     if (conBloque.has(Number(r.product_id))) { tapa(x, y, w, h, r.color_fondo); continue; }
     const d = D[r.product_id];
@@ -10910,7 +11004,9 @@ function _pintarEtiquetaPdf(doc: any, E: any, pageW: number, pageH: number): voi
   for (const p of _disenoEtiqueta(E, pageW, pageH)) {
     doc.save();
     if (p.rot) doc.rotate(p.rot.a, { origin: [p.rot.cx, p.rot.cy] });
-    if (p.t === 'rect') {
+    if (p.t === 'img') {
+      doc.image(p.buf, p.x, p.y, { width: p.w, height: p.h });
+    } else if (p.t === 'rect') {
       if (p.r) doc.roundedRect(p.x, p.y, p.w, p.h, p.r); else doc.rect(p.x, p.y, p.w, p.h);
       if (p.op != null) doc.fillOpacity(p.op);
       if (p.stroke) doc.lineWidth(p.lw || 1).fillAndStroke(p.fill, p.stroke); else doc.fill(p.fill);
@@ -10928,6 +11024,7 @@ function _svgEtiqueta(E: any, W: number, H: number): string {
   const n = (v: number) => (Math.round(v * 100) / 100).toString();
   const els = _disenoEtiqueta(E, W, H).map(p => {
     const rot = p.rot ? ` transform="rotate(${p.rot.a} ${n(p.rot.cx)} ${n(p.rot.cy)})"` : '';
+    if (p.t === 'img') return '';   // las tablas se pegan aparte con sharp (_ponerEtiquetaEnImagen)
     if (p.t === 'rect') {
       return `<rect x="${n(p.x)}" y="${n(p.y)}" width="${n(p.w)}" height="${n(p.h)}"${p.r ? ` rx="${n(p.r)}"` : ''} fill="${p.fill}"`
         + (p.op != null ? ` fill-opacity="${p.op}"` : '') + (p.stroke ? ` stroke="${p.stroke}" stroke-width="${n(p.lw || 1)}"` : '') + `${rot}/>`;
@@ -10944,7 +11041,20 @@ async function _ponerEtiquetaEnImagen(buf: Buffer, E: any): Promise<Buffer> {
     const m = await sharp(buf).metadata();
     const W = m.width || 0, H = m.height || 0;
     if (!W || !H) return buf;
-    return await sharp(buf).composite([{ input: Buffer.from(_svgEtiqueta(E, W, H)), top: 0, left: 0 }]).png().toBuffer();
+    // Primero las tablas vivas (debajo), después el resto de la etiqueta.
+    const capas: sharp.OverlayOptions[] = [];
+    for (const tb of (E.tablas || [])) {
+      if (!tb.png) continue;
+      const left = Math.round(tb.x / 100 * W), top = Math.round(tb.y / 100 * H);
+      const tw = Math.max(1, Math.round(tb.wRel / 100 * W)), th = Math.max(1, Math.round(tb.hRel / 100 * H));
+      if (left >= W || top >= H) continue;
+      let img = await sharp(tb.png).resize(tw, th, { fit: 'fill' }).png().toBuffer();
+      const cw = Math.min(tw, W - left), ch = Math.min(th, H - top);
+      if (cw < tw || ch < th) img = await sharp(img).extract({ left: 0, top: 0, width: cw, height: ch }).png().toBuffer();
+      capas.push({ input: img, left, top });
+    }
+    capas.push({ input: Buffer.from(_svgEtiqueta(E, W, H)), top: 0, left: 0 });
+    return await sharp(buf).composite(capas).png().toBuffer();
   } catch (e) {
     console.error('[etiqueta-imagen] Fallo:', (e as Error).message);
     return buf;
@@ -11540,7 +11650,9 @@ async function recomponerLaminaHoy(sheetId: number, tarifa: number, sinRecuadros
   const lt = await pool.query(
     `SELECT lt.x, lt.y, lt.ancho, lt.alto, t.datos FROM lamina_tabla lt
        JOIN expositor_tabla t ON t.id = lt.tabla_id
-      WHERE lt.sheet_id = $1 AND lt.activo = TRUE AND lt.deleted_at IS NULL AND t.deleted_at IS NULL`, [sheetId]);
+      WHERE lt.sheet_id = $1 AND lt.activo = TRUE AND lt.deleted_at IS NULL AND t.deleted_at IS NULL
+        AND NOT ($2::boolean AND COALESCE((t.datos->>'viva')::boolean, FALSE))`, [sheetId, sinRecuadros]);
+  // (con la etiqueta nueva, las tablas VIVAS las pega la etiqueta con las cifras de hoy)
   const huecos = lt.rows.map((r: any) => ({ x: Number(r.x), y: Number(r.y), x2: Number(r.x) + Number(r.ancho), y2: Number(r.y) + Number(r.alto) }));
   // ¿El centro del recuadro cae dentro de algún hueco de tabla? (en %)
   const dentroDeTabla = (rec: any) => {
@@ -11991,7 +12103,8 @@ app.get('/api/tablas', verifyToken, requireRealAdmin, async (req: AuthRequest, r
     const tablas = r.rows.map((t: any) => {
       const c = computarTabla(t.datos);
       return { id: t.id, nombre: t.nombre, archivo: t.archivo, updated_at: t.updated_at,
-               n_filas: c.n_filas, n_secciones: c.n_secciones, n_columnas: (c as any).n_columnas || null, n_hojas: (c as any).n_hojas || 1, total: c.total };
+               n_filas: c.n_filas, n_secciones: c.n_secciones, n_columnas: (c as any).n_columnas || null, n_hojas: (c as any).n_hojas || 1, total: c.total,
+               viva: !!(t.datos && t.datos.viva) };
     });
     res.json({ success: true, tablas });
   } catch (e) { res.status(500).json({ success: false, error: (e as Error).message }); }
@@ -12016,10 +12129,77 @@ app.get('/api/tablas/:id/preview.png', verifyToken, async (req: AuthRequest, res
     // vista previa del editor sale igual que al pegarla: mismo reparto de
     // columnas y misma letra. Sin él, letra por defecto.
     const alto = Number(req.query.alto) || undefined;
-    const { buffer } = await renderTablaExpositor(r.rows[0].datos, { width: w, alto });
+    // v350: una tabla VIVA se enseña con las cifras de hoy (PVL de Sage).
+    const { datos } = await _vivificarConSage(r.rows[0].datos);
+    const { buffer } = await renderTablaExpositor(datos, { width: w, alto });
     res.setHeader('Content-Type', 'image/png');
     res.setHeader('Cache-Control', 'no-store');
     res.send(buffer);
+  } catch (e) { res.status(500).json({ success: false, error: (e as Error).message }); }
+});
+
+// v350 Encender / apagar «tabla viva» (lotes de expositor): recalcula PVL de Sage, precio
+// final, importe y totales. Se detectan las columnas por su cabecera y se guardan.
+app.post('/api/tablas/:id/viva', verifyToken, requireRealAdmin, async (req: AuthRequest, res: Response) => {
+  try {
+    const id = Number(req.params.id);
+    const r = await pool.query(`SELECT datos FROM expositor_tabla WHERE id=$1 AND deleted_at IS NULL`, [id]);
+    if (!r.rows.length) { res.status(404).json({ success: false, error: 'No encontrada' }); return; }
+    const datos = r.rows[0].datos || {};
+    const on = req.body?.on !== false;
+    const bloques = Array.isArray(datos.bloques) ? datos.bloques : [];
+    if (on) {
+      let alguno = false;
+      const columnas: string[] = [];
+      for (const b of bloques) {
+        const v = detectarViva(b);
+        b.viva = v;
+        if (v) {
+          alguno = true;
+          const nom = (i: number) => `«${b.cabeceras[i]}»`;
+          columnas.push(`C.N. ${nom(v.cn)}, unidades ${nom(v.uds)}, PVL ${nom(v.pvl)}, dto. ${nom(v.dto)}, precio final ${v.final.map(nom).join(' y ') || '—'}, importe ${v.importe != null ? nom(v.importe) : '—'}`
+            + (v.ocultar.length ? `; columnas de trabajo que no se enseñan: ${v.ocultar.map(nom).join(', ')}` : ''));
+        }
+      }
+      if (!alguno) {
+        res.status(422).json({ success: false, error: 'No encuentro las columnas C.N., unidades, PVL y Dto. en esta tabla: no puede recalcularse sola.' });
+        return;
+      }
+      datos.viva = true;
+      await pool.query(`UPDATE expositor_tabla SET datos=$1, updated_at=NOW() WHERE id=$2`, [JSON.stringify(datos), id]);
+      const { avisos } = await _vivificarConSage(datos);
+      res.json({ success: true, viva: true, columnas, avisos });
+    } else {
+      datos.viva = false;
+      await pool.query(`UPDATE expositor_tabla SET datos=$1, updated_at=NOW() WHERE id=$2`, [JSON.stringify(datos), id]);
+      res.json({ success: true, viva: false });
+    }
+  } catch (e) { res.status(500).json({ success: false, error: (e as Error).message }); }
+});
+
+// v350 Imagen de una tabla VIVA dibujada para su hueco de la lámina (la pinta el visor
+// encima, dentro de la etiqueta nueva). Cabeceras X-W-Rel / X-H-Rel = % que ocupa.
+app.get('/api/lamina-tabla/:id/viva.png', verifyToken, async (req: AuthRequest, res: Response) => {
+  try {
+    const r = await pool.query(
+      `SELECT lt.*, t.datos, s.imagen_path, COALESCE(c.etiqueta_nueva,'no') AS estado
+         FROM lamina_tabla lt JOIN expositor_tabla t ON t.id = lt.tabla_id AND t.deleted_at IS NULL
+         JOIN sheets s ON s.id = lt.sheet_id JOIN catalogs c ON c.id = s.catalog_id
+        WHERE lt.id = $1 AND lt.deleted_at IS NULL`, [Number(req.params.id)]);
+    if (!r.rows.length) { res.status(404).json({ success: false, error: 'No encontrada' }); return; }
+    const a = r.rows[0];
+    const esAdmin = (req.user as any)?.role === 'admin' || !!(req.user as any)?._realAdminId;
+    if (a.estado !== 'activa' && !esAdmin) { res.status(403).json({ success: false, error: 'No disponible' }); return; }
+    const abs = resolverRutaImagen(a.imagen_path, UPLOADS_DIR);
+    if (!abs || !fs.existsSync(abs)) { res.status(404).json({ success: false, error: 'Lámina sin imagen' }); return; }
+    const m = await sharp(abs).metadata();
+    const p = await _pngTablaEnHueco(a.datos, abs, m.width || 0, m.height || 0,
+      { x: Number(a.x), y: Number(a.y), ancho: Number(a.ancho), alto: Number(a.alto) });
+    if (!p) { res.status(422).json({ success: false, error: 'Hueco demasiado pequeño' }); return; }
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('Cache-Control', 'no-store');   // los precios cambian
+    res.setHeader('X-W-Rel', String(p.wRel)); res.setHeader('X-H-Rel', String(p.hRel));
+    res.send(p.buf);
   } catch (e) { res.status(500).json({ success: false, error: (e as Error).message }); }
 });
 
@@ -12077,7 +12257,12 @@ app.put('/api/tablas/:id', verifyToken, requireRealAdmin, uploadTablaMem.single(
       }
       (req as any)._avisoTabla = aviso;
       calc = computarTabla({ bloques: [elegido] });
-      sets.push(`datos=$${i++}`); vals.push(JSON.stringify({ bloques: [elegido] }));
+      // v350: si era una tabla VIVA, lo sigue siendo con el Excel nuevo (columnas redetectadas).
+      const previa = await pool.query(`SELECT datos FROM expositor_tabla WHERE id=$1`, [id]);
+      const eraViva = !!previa.rows[0]?.datos?.viva;
+      const nuevo: any = { bloques: [elegido] };
+      if (eraViva) { (elegido as any).viva = detectarViva(elegido); nuevo.viva = !!(elegido as any).viva; }
+      sets.push(`datos=$${i++}`); vals.push(JSON.stringify(nuevo));
       sets.push(`archivo=$${i++}`); vals.push(req.file.originalname.slice(0, 200));
     }
     if (!sets.length) { res.status(400).json({ success: false, error: 'Nada que actualizar' }); return; }

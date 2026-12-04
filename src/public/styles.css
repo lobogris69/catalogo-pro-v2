@@ -4282,6 +4282,7 @@ body.con-banner-update .barra-enlace {
    cada precio impreso, bloque completo (CN, PVL, PVPR, oferta, IVA) y banda de baja. */
 .visor-etiqueta-capa { position: absolute; inset: 0; pointer-events: none; z-index: 1; }
 .etq-tapa { position: absolute; }
+.etq-tabla { position: absolute; display: block; max-width: none; }   /* v350 tabla viva del lote */
 .etq-pildora {
   position: absolute; display: flex; align-items: center; justify-content: flex-start;
 }

@@ -4,7 +4,7 @@
 // Versión visible de la app. IMPORTANTE: subirla a la vez que CACHE_VERSION en
 // sw.js (app.js y sw.js se cachean juntos en el shell del SW, así que esta
 // constante refleja la versión REALMENTE cargada, no la última del servidor).
-const APP_VERSION = 'v349 · 4 dic 2026';
+const APP_VERSION = 'v350 · 4 dic 2026';
 const API = '';
 
 // ============================================================================
@@ -5204,7 +5204,34 @@ function _etqVisible() {
   return esAdminReal() && _etqVerNueva;
 }
 
+// v350 TABLAS VIVAS (lotes de expositor): imagen ya dibujada por el servidor con el PVL de
+// Sage, para su hueco. Se pide con token (no vale un src) y se guarda mientras dure la lámina.
+let _etqTablasImg = {};   // id de lamina_tabla -> { url, wRel, hRel } | 'cargando' | 'error'
+async function _cargarTablaViva(t) {
+  if (_etqTablasImg[t.id]) return;
+  _etqTablasImg[t.id] = 'cargando';
+  const sheetId = _etqSheetId;
+  try {
+    const headers = {};
+    if (token) headers['Authorization'] = 'Bearer ' + token;
+    if (impersonating && user && user.role === 'admin') headers['X-Impersonate-User'] = String(impersonating.id);
+    const r = await fetch(API + '/api/lamina-tabla/' + t.id + '/viva.png', { headers });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const wRel = Number(r.headers.get('X-W-Rel')), hRel = Number(r.headers.get('X-H-Rel'));
+    const url = URL.createObjectURL(await r.blob());
+    if (_etqSheetId !== sheetId) { URL.revokeObjectURL(url); return; }
+    _etqTablasImg[t.id] = { url, wRel, hRel };
+  } catch (e) { _etqTablasImg[t.id] = 'error'; }
+  pintarEtiquetaNueva();
+}
+function _dentroDeTablaEtq(r, tablas) {
+  const cx = Number(r.x) + Number(r.ancho) / 2, cy = Number(r.y) + Number(r.alto) / 2;
+  return tablas.some(t => cx >= t.x && cx <= t.x + t.ancho && cy >= t.y && cy <= t.y + t.alto);
+}
+
 async function cargarEtiquetaNueva(sheetId) {
+  Object.values(_etqTablasImg).forEach(v => { if (v && v.url) URL.revokeObjectURL(v.url); });
+  _etqTablasImg = {};
   _etqSheetId = sheetId; _etqNueva = null;
   pintarEtiquetaNueva();
   // Al comercial solo le interesa si el catálogo la tiene activa; el servidor ya lo filtra.
@@ -5295,8 +5322,22 @@ function pintarEtiquetaNueva() {
   const conBloque = new Set((E.bloques || [])
     .filter(b => b.product_id && /(^|,)(pvl|pvpr)(,|$)/.test(String(b.lineas || 'cn,pvl,pvpr,oferta,iva')))
     .map(b => Number(b.product_id)));
-  // 1) PÍLDORAS sobre cada precio impreso (tamaño único por lámina = la mediana).
+  // 0) TABLAS VIVAS de los lotes de expositor (debajo de todo; mismas cifras que el PDF).
+  const tablas = E.tablas || [];
+  tablas.forEach(t => {
+    const im = _etqTablasImg[t.id];
+    if (!im) { _cargarTablaViva(t); return; }
+    if (!im.url) return;
+    const el = document.createElement('img');
+    el.src = im.url; el.alt = 'Tabla del lote';
+    el.className = 'etq-tabla';
+    el.style.left = t.x + '%'; el.style.top = t.y + '%'; el.style.width = im.wRel + '%'; el.style.height = im.hRel + '%';
+    capa.appendChild(el);
+  });
+  // 1) PÍLDORAS sobre cada precio impreso (tamaño único por lámina = la mediana). Dentro del
+  //    hueco de una tabla viva no: la tabla ya trae ese precio.
   (E.pildoras || []).forEach(r => {
+    if (_dentroDeTablaEtq(r, tablas)) return;
     const d = D[r.product_id];
     // Tapa un poco más que el número viejo (como la reescritura antigua) para no dejar restos.
     const x = r.x, y = r.y - r.alto * 0.12, w = r.ancho * 1.15, h = r.alto * 1.25;
@@ -5333,10 +5374,12 @@ function pintarEtiquetaNueva() {
   // 4) PANEL de revisión (solo admin): avisos por artículo y botón «Revisada».
   if (panel && esAdminReal()) {
     const filas = Object.keys(D).map(id => ({ id, d: D[id] })).filter(x => x.d.avisos && x.d.avisos.length);
+    // Avisos de las tablas vivas (artículo que no está en Sage o de baja) en la misma lista.
+    tablas.forEach(t => { if (t.avisos && t.avisos.length) filas.push({ id: 't' + t.id, d: { nombre: '📋 ' + t.nombre, avisos: t.avisos } }); });
     const rev = E.revisada_at;
     panel.innerHTML = `<div class="etq-avisos">
         <b>🏷️ Etiqueta nueva</b> · catálogo en <b>${E.estado === 'activa' ? 'ACTIVO (la ven todos)' : 'prueba (solo tú)'}</b>
-        · ${(E.pildoras || []).length} precio(s), ${(E.bloques || []).length} bloque(s)
+        · ${(E.pildoras || []).length} precio(s), ${(E.bloques || []).length} bloque(s)${tablas.length ? ', ' + tablas.length + ' tabla(s) de lote al día' : ''}
         <button class="btn btn-pequeno" style="margin-left:8px;background:${rev ? '#dcfce7' : '#fff'}" onclick="marcarEtiquetaRevisada(${_etqSheetId}, ${rev ? 'false' : 'true'})">${rev ? '✅ Revisada (quitar)' : '☑️ Marcar revisada'}</button>
         ${filas.length ? `<ul>${filas.map(x => `<li><b>${escape(x.d.nombre || ('#' + x.id))}</b>: ${x.d.avisos.map(escape).join(' · ')}</li>`).join('')}</ul>`
           : '<div class="etq-ok">Sin avisos: todos los datos cuadran.</div>'}
@@ -7649,18 +7692,33 @@ async function cargarTablasAdmin() {
                onchange="marcarTabla(${t.id}, this.checked)" title="Marcar para acciones en bloque"
                style="width:18px;height:18px;accent-color:var(--brand);flex-shrink:0;cursor:pointer">
         <div style="flex:1;min-width:0">
-          <div style="font-weight:600;font-size:13px">${escape(t.nombre)}</div>
+          <div style="font-weight:600;font-size:13px">${escape(t.nombre)}${t.viva ? ' <span style="background:#dcfce7;color:#166534;border-radius:6px;padding:1px 6px;font-size:11px" title="Se recalcula sola con el PVL de Sage (sale con la etiqueta nueva)">⚡ viva</span>' : ''}</div>
           <div style="font-size:12px;color:var(--gris-texto)">${t.n_filas} filas${t.n_hojas > 1 ? ' · ' + t.n_hojas + ' hojas' : ''}${t.n_columnas ? ' · ' + t.n_columnas + ' columnas' : ''}${t.n_secciones ? ' · ' + t.n_secciones + ' apartados' : ''}${
             t.total != null ? ' · TOTAL ' + Number(t.total).toFixed(2).replace('.', ',') + '€ <span title="Tabla del formato antiguo: vuelve a subir el Excel para que se refleje tal cual">(formato antiguo)</span>' : ''
           } · actualizada ${f(t.updated_at)}</div>
         </div>
         <button class="btn btn-secondary btn-pequeno" onclick="verTablaExpositor(${t.id}, '${escape((t.nombre || '').replace(/'/g, "\\'"))}')">👁️ Ver</button>
+        <button class="btn btn-secondary btn-pequeno" onclick="alternarTablaViva(${t.id}, ${t.viva ? 'false' : 'true'})"
+                title="Tabla viva: cada fila coge el PVL de Sage por su C.N. y recalcula precio final, importe y TOTAL con el Dto. del lote">${t.viva ? '⚡ Quitar viva' : '⚡ Hacer viva'}</button>
         <label class="btn btn-secondary btn-pequeno" style="cursor:pointer" title="Actualizar precios: sube el Excel nuevo">🔄 Actualizar
           <input type="file" accept=".xlsx,.xls" style="display:none" onchange="actualizarTablaExcel(${t.id}, this)"></label>
         <button class="btn-borrar" onclick="borrarTablaExpositor(${t.id}, '${escape((t.nombre || '').replace(/'/g, "\\'"))}')" title="Eliminar tabla">✖</button>
       </div>`).join('');
     actualizarBarraTablas();
   } catch (e) { $l.innerHTML = `<div class="error-msg">${escape(e.message)}</div>`; }
+}
+
+// v350 Encender / apagar «tabla viva» (lotes de expositor).
+async function alternarTablaViva(id, on) {
+  try {
+    const r = await api('/api/tablas/' + id + '/viva', { method: 'POST', body: { on: !!on } });
+    if (on) {
+      alert('⚡ Tabla viva.\n\nColumnas que he reconocido:\n' + (r.columnas || []).join('\n')
+        + '\n\nCada fila coge el PVL de Sage por su C.N. y se recalculan precio final, importe y TOTAL con el Dto. de la tabla. Sale en las láminas con la etiqueta nueva.'
+        + ((r.avisos || []).length ? '\n\nAvisos:\n· ' + r.avisos.join('\n· ') : ''));
+    }
+    cargarTablasAdmin();
+  } catch (e) { alert(e.message); }
 }
 
 // Envía UN Excel y devuelve la respuesta ya validada (lanza si falla).

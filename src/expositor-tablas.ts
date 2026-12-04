@@ -24,8 +24,12 @@ export interface FilaFiel { tipo: TipoFila; celdas: string[]; }
 // Un bloque = la tabla de UNA hoja del Excel. Un libro con varias hojas
 // ("Emuliquen" y "Lactulosa", "Tabla 1" y "Tabla 2") produce varios bloques,
 // que se dibujan uno debajo de otro — antes solo se quedaba una hoja.
-export interface BloqueTabla { titulo: string; cabeceras: string[]; filas: FilaFiel[]; numericas: boolean[]; }
+export interface BloqueTabla { titulo: string; cabeceras: string[]; filas: FilaFiel[]; numericas: boolean[]; viva?: VivaCfg | null; }
+// v350 TABLA VIVA (lotes de expositor, Fernando 3-dic): qué columna es cada cosa. Solo la
+// llevan las tablas que se marcan «vivas»; el resto se sigue dibujando fiel a su Excel.
+export interface VivaCfg { cn: number; uds: number; pvl: number; dto: number; final: number[]; importe: number | null; ocultar: number[]; }
 export interface DatosTabla {
+  viva?: boolean;            // v350: recalcular con el PVL de Sage (ver vivificarTabla)
   titulo?: string;
   bloques?: BloqueTabla[];   // formato actual: una tabla por hoja del Excel
   // --- formato de una sola hoja (tablas guardadas con v110) ---
@@ -580,6 +584,125 @@ export async function renderTablaExpositor(datos: DatosTabla, opts?: { width?: n
   const svg = `<svg width="${Wout}" height="${H}" xmlns="http://www.w3.org/2000/svg">${fondo}${els}</svg>`;
   const buffer = await sharp(Buffer.from(svg)).png().toBuffer();
   return { buffer, width: Wout, height: H };
+}
+
+// ============================================================================
+// v350 TABLA VIVA — lotes de expositor (Fernando, 3-dic-2026): «cada celda tiene que
+// recalcularse (PVL de Sage, Dto., precio final, importe y TOTAL) cuando cambia el PVL o
+// el Dto.». Es OPCIONAL por tabla (datos.viva): las demás siguen fieles a su Excel.
+// Cuentas comprobadas con las láminas impresas de Essity (4-dic):
+//   precio final = PVL × (1 − dto)            → se enseña redondeado a 2 decimales
+//   importe      = uds × PVL × (1 − dto)      → sin redondear por dentro
+//   subtotal / TOTAL = suma de importes sin redondear (lote 1: 1.220,55 €)
+// El Dto. es el del LOTE (lo que pone la tabla): es independiente del de suelto.
+// ============================================================================
+export function detectarViva(b: BloqueTabla): VivaCfg | null {
+  const h = b.cabeceras.map(norm);
+  const primero = (f: (s: string) => boolean) => h.findIndex(f);
+  const cn = primero(s => s === 'cn' || s === 'codigonacional' || s === 'codnacional');
+  const uds = primero(s => /^(uds?|unds?|unid|unidades|cant|cantidad)$/.test(s));
+  const pvl = primero(s => s === 'pvl' || s === 'pvf');
+  const dto = primero(s => s === 'dto' || s === 'descuento');
+  if ([cn, uds, pvl, dto].some(i => i < 0)) return null;
+  const final: number[] = []; const ocultar: number[] = [];
+  let importe: number | null = null;
+  h.forEach((s, i) => {
+    if (i === cn || i === uds || i === pvl || i === dto) return;
+    const esFinal = /final|neto/.test(s) || s === 'pvldto';
+    if (s.startsWith('importe') && importe == null) { importe = i; return; }
+    if (esFinal) {
+      // Una 2.ª columna de precio con dto. es de trabajo del Excel (no va impresa): se
+      // recalcula igual, pero no se enseña.
+      if (final.length && h[final[0]] === s) ocultar.push(i);
+      final.push(i); return;
+    }
+    if (s === 'dto' || s === 'descuento') ocultar.push(i);   // Dto. repetido (columna de trabajo)
+  });
+  if (!final.length && importe == null) return null;
+  return { cn, uds, pvl, dto, final, importe, ocultar };
+}
+
+// CN impreso («211444.9», «177951,9», «171860») → sus 6 cifras.
+export function cn6DeCelda(s: string): string | null {
+  const d = String(s || '').replace(/\D/g, '');
+  return d.length >= 6 ? d.slice(0, 6) : null;
+}
+
+// Número escrito a la española o a la inglesa: «2,60 €», «3,3», «-25%», «1.220,55»,
+// «1,163.75 €» (el Excel de julio). El separador decimal es el ÚLTIMO que aparece.
+const _num = (s: string): number | null => {
+  let t = String(s || '').replace(/[€%\s ]/g, '');
+  if (!t || !/\d/.test(t)) return null;
+  const lc = t.lastIndexOf(','), ld = t.lastIndexOf('.');
+  if (lc >= 0 && ld >= 0) t = lc > ld ? t.replace(/\./g, '').replace(',', '.') : t.replace(/,/g, '');
+  else if (lc >= 0) t = t.replace(',', '.');
+  else if (/^-?\d{1,3}(\.\d{3})+$/.test(t)) t = t.replace(/\./g, '');
+  const v = Number(t);
+  return Number.isFinite(v) ? v : null;
+};
+// Redondeo como Excel: 3,30 × 0,75 = 2,475 → 2,48. En coma flotante sale 2,4749999… y
+// Math.round daba 2,47; pasar antes por toFixed(8) quita ese error de representación.
+const _r2 = (n: number) => Math.round(Number((n * 100).toFixed(8))) / 100;
+function _eurEs(n: number, conEuro: boolean): string {
+  const [e, d] = _r2(n).toFixed(2).split('.');
+  return e.replace(/\B(?=(\d{3})+(?!\d))/g, '.') + ',' + d + (conEuro ? ' €' : '');
+}
+
+// Devuelve la tabla con las cifras recalculadas (y sin las columnas de trabajo) y los avisos.
+// pvlDe(cn6) = PVL de Sage, o null si el artículo no está (entonces vale el PVL de la tabla).
+export function vivificarTabla(datos: DatosTabla, pvlDe: (cn6: string) => { pvl: number | null; baja?: boolean } | null): { datos: DatosTabla; avisos: string[] } {
+  const avisos: string[] = [];
+  const bloques = bloquesDe(datos).map(b => {
+    const v = b.viva || detectarViva(b);
+    if (!v) return b;
+    let sumaTramo = 0, sumaTotal = 0;
+    // ¿Lleva «€» cada columna? Lo que haga la mayoría de sus filas (el Excel lo mezcla).
+    const datosF = b.filas.filter(f => f.tipo === 'datos');
+    const euroCol = b.cabeceras.map((_, i) => {
+      const con = datosF.filter(f => f.celdas[i]).length;
+      return con > 0 && datosF.filter(f => /€/.test(f.celdas[i] || '')).length * 2 > con;
+    });
+    const filas = b.filas.map(f => {
+      const c = [...f.celdas];
+      if (f.tipo === 'seccion') { sumaTramo = 0; return { tipo: f.tipo, celdas: c }; }
+      if (f.tipo === 'datos') {
+        const cn = cn6DeCelda(c[v.cn]);
+        const uds = _num(c[v.uds]) || 0;
+        const dto = Math.abs(_num(c[v.dto]) || 0) / 100;
+        let pvl = _num(c[v.pvl]);
+        const s = cn ? pvlDe(cn) : null;
+        const nombre = (c[0] || '') + (c[1] ? ' ' + c[1] : '');
+        if (s && s.pvl != null) pvl = s.pvl;
+        else avisos.push(`${nombre.trim()} (C.N. ${c[v.cn] || '?'}): ${s ? 'sin PVL en Sage' : 'no está en Sage'}; se deja el PVL de la tabla`);
+        if (s && s.baja) avisos.push(`${nombre.trim()} (C.N. ${c[v.cn]}): dado de baja en Sage`);
+        if (pvl == null) return { tipo: f.tipo, celdas: c };
+        c[v.pvl] = _eurEs(pvl, euroCol[v.pvl]);
+        const fin = pvl * (1 - dto);
+        v.final.forEach(i => { c[i] = _eurEs(fin, euroCol[i]); });
+        const imp = uds * fin;
+        if (v.importe != null) c[v.importe] = _eurEs(imp, true);
+        sumaTramo += imp; sumaTotal += imp;
+        return { tipo: f.tipo, celdas: c };
+      }
+      if (f.tipo === 'total') {
+        // La cifra va donde estaba la del Excel; «TOTAL» = todo el bloque, si no, el tramo.
+        const esGeneral = c.some(x => /total/i.test(x || ''));
+        const iNum = c.findIndex((x, i) => x && !/total/i.test(x) && _num(x) != null && i !== v.dto);
+        if (iNum >= 0) c[iNum] = _eurEs(esGeneral ? sumaTotal : sumaTramo, true);
+        if (!esGeneral) sumaTramo = 0;
+        return { tipo: f.tipo, celdas: c };
+      }
+      return { tipo: f.tipo, celdas: c };
+    });
+    const quitar = new Set(v.ocultar);
+    const fuera = <T>(arr: T[]) => arr.filter((_, i) => !quitar.has(i));
+    return {
+      titulo: b.titulo, viva: null,
+      cabeceras: fuera(b.cabeceras), numericas: fuera(b.numericas),
+      filas: filas.map(f => ({ tipo: f.tipo, celdas: fuera(f.celdas) })),
+    } as BloqueTabla;
+  });
+  return { datos: { titulo: datos.titulo, bloques }, avisos };
 }
 
 // Dibujo de las tablas guardadas con el formato antiguo (secciones/filas
