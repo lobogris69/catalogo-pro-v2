@@ -4,7 +4,7 @@
 // Versión visible de la app. IMPORTANTE: subirla a la vez que CACHE_VERSION en
 // sw.js (app.js y sw.js se cachean juntos en el shell del SW, así que esta
 // constante refleja la versión REALMENTE cargada, no la última del servidor).
-const APP_VERSION = 'v348 · 4 dic 2026';
+const APP_VERSION = 'v349 · 4 dic 2026';
 const API = '';
 
 // ============================================================================
@@ -2905,7 +2905,7 @@ function verLaminaMontada(sheetId) {
   hacerDialogoArrastrable(m.querySelector('.modal-card'), m.querySelector('.modal-header'));
   const img = m.querySelector('img');
   const headers = {}; if (token) headers['Authorization'] = 'Bearer ' + token;
-  fetch(API + '/api/sheets/' + sheetId + '/recompuesta?tarifa=1', { headers }).then(r => r.blob()).then(b => { img.src = URL.createObjectURL(b); }).catch(() => {});
+  fetch(API + '/api/sheets/' + sheetId + '/recompuesta?tarifa=1' + _qEtq(), { headers }).then(r => r.blob()).then(b => { img.src = URL.createObjectURL(b); }).catch(() => {});
 }
 
 function abrirModalEditarLamina(sheet, catalogId) {
@@ -5216,6 +5216,10 @@ async function cargarEtiquetaNueva(sheetId) {
   pintarEtiquetaNueva();
 }
 
+// Parámetro para que el PDF / la lámina montada lleven la etiqueta en PRUEBA (solo el admin
+// con «Etiqueta nueva» encendida; si el catálogo la tiene activa, la llevan siempre).
+function _qEtq() { return (esAdminReal() && _etqVerNueva) ? '&etiqueta=1' : ''; }
+
 function alternarEtiquetaNueva() {
   _etqVerNueva = !_etqVerNueva;
   localStorage.setItem('cp_etq_nueva', _etqVerNueva ? '1' : '0');
@@ -5370,7 +5374,7 @@ function _tarifaVisor() {
 
 async function descargarLaminaHoy(sheetId) {
   try {
-    await _descargarBlobAuth('/api/sheets/' + sheetId + '/recompuesta?tarifa=' + _tarifaVisor(), 'lamina_' + sheetId + '_precios_hoy.png');
+    await _descargarBlobAuth('/api/sheets/' + sheetId + '/recompuesta?tarifa=' + _tarifaVisor() + _qEtq(),'lamina_' + sheetId + '_precios_hoy.png');
   } catch (e) { alert('No se pudo generar la lámina: ' + e.message); }
 }
 
@@ -20430,7 +20434,7 @@ async function verLaminaCoordinacion(sheetId) {
     const original = vurl(L.imagen_path, L);
     let montadaURL = null, viendoOriginal = false;
     const headers = {}; if (token) headers['Authorization'] = 'Bearer ' + token;
-    fetch(API + '/api/sheets/' + L.id + '/recompuesta?tarifa=1', { headers })
+    fetch(API + '/api/sheets/' + L.id + '/recompuesta?tarifa=1' + _qEtq(), { headers })
       .then(r => r.ok ? r.blob() : Promise.reject(new Error('no')))
       .then(b => { montadaURL = URL.createObjectURL(b); if (!viendoOriginal) $img.src = montadaURL; })
       .catch(() => {   // si el montaje falla, mejor el original que un hueco

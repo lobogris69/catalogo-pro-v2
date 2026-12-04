@@ -2109,7 +2109,7 @@ app.get('/api/health', async (_req, res) => {
       // Marca del build: se sube A MANO en cada cambio de BACKEND. Sin esto no hay
       // forma de saber si Railway ya sirve el codigo nuevo (el APP_VERSION del
       // frontend solo delata los cambios de app.js) y se acaba depurando a ciegas.
-      build: 'v348-etiqueta-pdf-4dic',
+      build: 'v349-etiqueta-lamina-hoy-4dic',
       service: 'CatalogPRO v2',
       db_ms: Date.now() - t0,
       uptime_s: Math.round(process.uptime()),
@@ -10766,27 +10766,64 @@ function _anchoMaxPildora(r: any, todas: any[]): number {
   return Math.max(Number(r.ancho), lim - x);
 }
 
-// Dibuja la etiqueta encima de la lámina ya pintada en la página (0,0 → pageW×pageH), en
-// VECTOR: el texto sale nítido a cualquier zoom. Copia el dibujo del visor (styles.css .etq-*).
-function _pintarEtiquetaPdf(doc: any, E: any, pageW: number, pageH: number): void {
+// v349 DISEÑO ÚNICO DE LA ETIQUETA. _disenoEtiqueta() decide QUÉ se pinta y DÓNDE
+// (rectángulos y textos en las unidades de la salida) y dos «pintores» lo dibujan: en el
+// PDF (pdfkit, vector) y en la imagen «Lámina con precios de hoy» (SVG sobre la lámina con
+// sharp). Así PDF e imagen salen idénticos. Copia el dibujo del visor (styles.css .etq-*).
+// Las medidas de texto son las de Helvetica (pdfkit); en la imagen se pinta con Liberation
+// Sans, que tiene las MISMAS medidas (está en el Dockerfile).
+type RotEtq = { a: number; cx: number; cy: number };
+type PrimEtq =
+  | { t: 'rect'; x: number; y: number; w: number; h: number; fill: string; r?: number; stroke?: string; lw?: number; op?: number; rot?: RotEtq }
+  | { t: 'text'; x: number; y: number; s: string; size: number; bold: boolean; color: string; rot?: RotEtq };
+let _medDocEtq: any = null;
+function _anchoTextoEtq(s: string, size: number, bold: boolean): number {
+  if (!_medDocEtq) { const PDFK = require('pdfkit'); _medDocEtq = new PDFK({ autoFirstPage: false }); }
+  _medDocEtq.font(bold ? 'Helvetica-Bold' : 'Helvetica').fontSize(size);
+  return _medDocEtq.widthOfString(s);
+}
+// Color guardado («rgb(…)», «#abc», «#aabbcc») → «#rrggbb». pdfkit pintaba NEGRO un «rgb(…)»
+// (así se guarda el color de fondo de los recuadros). Cualquier cosa rara, blanco.
+function _colorEtq(c: any): string {
+  const s = String(c || '').trim();
+  const m = s.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+  const h2 = (v: string) => Math.max(0, Math.min(255, Number(v))).toString(16).padStart(2, '0');
+  if (m) return '#' + h2(m[1]) + h2(m[2]) + h2(m[3]);
+  if (/^#[0-9a-f]{6}$/i.test(s)) return s;
+  if (/^#[0-9a-f]{3}$/i.test(s)) return '#' + s.slice(1).split('').map(ch => ch + ch).join('');
+  return '#ffffff';
+}
+// Parte una línea (trozos con su estilo) en renglones que quepan en maxW. Corta solo por
+// espacios normales: los duros de las ofertas («12 uds −12 %») no se parten.
+type TrozoEtq = { s: string; bold: boolean; color: string };
+function _partirLineaEtq(partes: TrozoEtq[], size: number, maxW: number): { trozos: (TrozoEtq & { dx: number })[]; ancho: number }[] {
+  const palabras: TrozoEtq[] = [];
+  partes.forEach(p => p.s.split(/(?<= )/).forEach(w => { if (w) palabras.push({ s: w, bold: p.bold, color: p.color }); }));
+  const renglones: { trozos: (TrozoEtq & { dx: number })[]; ancho: number }[] = [];
+  let cur: (TrozoEtq & { dx: number })[] = [], x = 0;
+  for (const w of palabras) {
+    const ww = _anchoTextoEtq(w.s, size, w.bold);
+    const wSin = _anchoTextoEtq(w.s.replace(/ +$/, ''), size, w.bold);
+    if (cur.length && x + wSin > maxW) { renglones.push({ trozos: cur, ancho: x }); cur = []; x = 0; }
+    cur.push({ ...w, dx: x }); x += ww;
+  }
+  if (cur.length) renglones.push({ trozos: cur, ancho: x });
+  renglones.forEach(r => { const u = r.trozos[r.trozos.length - 1]; r.ancho = u.dx + _anchoTextoEtq(u.s.replace(/ +$/, ''), size, u.bold); });
+  return renglones;
+}
+
+function _disenoEtiqueta(E: any, pageW: number, pageH: number): PrimEtq[] {
+  const P: PrimEtq[] = [];
   const MAG = '#cc007a', OSCURO = '#2b2a29';
   // Las fuentes estándar del PDF no tienen el signo menos tipográfico.
   const t = (s: any) => String(s ?? '').replace(/−/g, '-');
   const X = (p: number) => Number(p) / 100 * pageW, Y = (p: number) => Number(p) / 100 * pageH;
   const pt = (rel: number) => Number(rel) / 100 * pageW;
   const eur = (n: number) => _fmtEurEtq(Number(n));
+  const BASE = 0.36;   // línea base = centro de la línea + 0,36·letra (mayúsculas centradas)
   const D = E.datos || {};
-  // pdfkit no entiende «rgb(…)» (así se guarda el color de fondo de los recuadros): lo
-  // pintaba NEGRO. Se pasa a [r,g,b]; cualquier cosa rara, blanco.
-  const col = (c: any): any => {
-    const s = String(c || '').trim();
-    const m = s.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
-    if (m) return [Number(m[1]), Number(m[2]), Number(m[3])];
-    if (/^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(s)) return s;
-    return '#ffffff';
-  };
   const tapa = (x: number, y: number, w: number, h: number, color: string) => {
-    doc.save(); doc.rect(X(x), Y(y), X(w), Y(h)).fill(col(color)); doc.restore();
+    P.push({ t: 'rect', x: X(x), y: Y(y), w: X(w), h: Y(h), fill: _colorEtq(color) });
   };
   const conBloque = new Set((E.bloques || [])
     .filter((b: any) => b.product_id && /(^|,)(pvl|pvpr)(,|$)/.test(String(b.lineas || 'cn,pvl,pvpr,oferta,iva')))
@@ -10802,21 +10839,16 @@ function _pintarEtiquetaPdf(doc: any, E: any, pageW: number, pageH: number): voi
     tapa(x, y, w, h, r.color_fondo);
     let fs = pt(E.tam_pildora * 0.78);
     const txt = (r.campo === 'pvpr' ? 'PVPR ' : 'PVL ') + eur(val);
-    doc.save();
-    doc.font('Helvetica-Bold').fontSize(fs);
-    // La píldora no pasa de 1,4 veces el recuadro (lo mismo que el visor): si no cabe, se
-    // encoge la letra. Si no, en láminas de precios grandes se pisaban unas a otras.
+    // No pasa de su hueco (ver _anchoMaxPildora): si no cabe, letra más pequeña. Si no, en
+    // láminas de precios grandes se pisaban unas a otras.
     const maxW = X(_anchoMaxPildora(r, E.pildoras || []));
-    const pw0 = doc.widthOfString(txt) + fs * 0.9;
-    if (pw0 > maxW) { fs = fs * maxW / pw0; doc.fontSize(fs); }
-    const tw = doc.widthOfString(txt);
-    const pw = tw + fs * 0.9, ph = fs * 1.31;
-    const px = X(x), py = Y(y) + Y(h) / 2 - ph / 2;
-    const o = fs * 0.08;
-    doc.roundedRect(px - o, py - o, pw + 2 * o, ph + 2 * o, fs * 0.45 + o).fill('#ffffff');
-    doc.roundedRect(px, py, pw, ph, fs * 0.45).fill(MAG);
-    doc.fillColor('#ffffff').text(txt, px + fs * 0.45, py + fs * 0.2, { lineBreak: false });
-    doc.restore();
+    const pw0 = _anchoTextoEtq(txt, fs, true) + fs * 0.9;
+    if (pw0 > maxW) fs = fs * maxW / pw0;
+    const pw = _anchoTextoEtq(txt, fs, true) + fs * 0.9, ph = fs * 1.31;
+    const px = X(x), py = Y(y) + Y(h) / 2 - ph / 2, o = fs * 0.08;
+    P.push({ t: 'rect', x: px - o, y: py - o, w: pw + 2 * o, h: ph + 2 * o, r: fs * 0.45 + o, fill: '#ffffff' });
+    P.push({ t: 'rect', x: px, y: py, w: pw, h: ph, r: fs * 0.45, fill: MAG });
+    P.push({ t: 'text', x: px + fs * 0.45, y: py + ph / 2 + fs * BASE, s: txt, size: fs, bold: true, color: '#ffffff' });
   }
   // 2) BLOQUES con sus tapas
   for (const b of (E.bloques || [])) {
@@ -10840,47 +10872,82 @@ function _pintarEtiquetaPdf(doc: any, E: any, pageW: number, pageH: number): voi
     }
     const padX = solo ? 0 : fs * 0.5, padY = solo ? 0 : fs * 0.3, gap = fs * 0.12;
     const innerW = Math.max(1, bw - 2 * padX);
-    doc.save();
     // Fondo blanco y marco magenta (sin marco si es de una sola línea, como en el visor).
-    if (solo) doc.rect(bx, by, bw, bh).fill('#ffffff');
-    else {
-      const lw = fs * 0.12;
-      doc.roundedRect(bx + lw / 2, by + lw / 2, bw - lw, bh - lw, fs * 0.5).lineWidth(lw).fillAndStroke('#ffffff', MAG);
-    }
-    doc.rect(bx, by, bw, bh).clip();
-    // Alto de cada línea (puede partirse en varias si no cabe a lo ancho).
-    const altos = lineas.map(l => {
-      doc.font(l.partes.some(p => p.bold) && l.partes.length === 1 ? 'Helvetica-Bold' : 'Helvetica').fontSize(l.size);
-      return doc.heightOfString(l.partes.map(p => p.s).join(''), { width: innerW, lineGap: 0 });
-    });
-    const total = altos.reduce((a, b2) => a + b2, 0) + gap * Math.max(0, lineas.length - 1);
+    if (solo) P.push({ t: 'rect', x: bx, y: by, w: bw, h: bh, fill: '#ffffff' });
+    else { const lw = fs * 0.12; P.push({ t: 'rect', x: bx + lw / 2, y: by + lw / 2, w: bw - lw, h: bh - lw, r: fs * 0.5, fill: '#ffffff', stroke: MAG, lw }); }
+    // Cada línea puede partirse en varios renglones si no cabe a lo ancho.
+    const bl = lineas.map(l => ({ l, lh: l.size * 1.1, rs: _partirLineaEtq(l.partes, l.size, innerW) }));
+    const total = bl.reduce((a, q) => a + q.lh * q.rs.length, 0) + gap * Math.max(0, lineas.length - 1);
     let cy = by + Math.max(padY, (bh - total) / 2);
-    lineas.forEach((l, i) => {
-      const opts: any = { width: innerW, lineGap: 0, align: solo ? 'center' : 'left' };
-      l.partes.forEach((p, j) => {
-        doc.font(p.bold ? 'Helvetica-Bold' : 'Helvetica').fontSize(l.size).fillColor(p.color);
-        const cont = j < l.partes.length - 1;
-        if (j === 0) doc.text(p.s, bx + padX, cy, { ...opts, continued: cont });
-        else doc.text(p.s, { ...opts, continued: cont });
-      });
-      cy += altos[i] + gap;
-    });
-    doc.restore();
+    for (const q of bl) {
+      for (const rg of q.rs) {
+        if (cy + q.lh > by + bh + 0.5) break;     // lo que no cabe no se pinta (como overflow:hidden)
+        const x0 = solo ? bx + (bw - rg.ancho) / 2 : bx + padX;
+        for (const tz of rg.trozos) {
+          const s = tz.s.replace(/ +$/, '');
+          if (s) P.push({ t: 'text', x: x0 + tz.dx, y: cy + q.lh / 2 + q.l.size * BASE, s, size: q.l.size, bold: tz.bold, color: tz.color });
+        }
+        cy += q.lh;
+      }
+      cy += gap;
+    }
   }
   // 3) ARTÍCULOS DE BAJA: velo blanco y banda roja girada «Ya no disponible».
   for (const z of (E.zonas_baja || [])) {
     const zx = X(z.x), zy = Y(z.y), zw = X(z.ancho), zh = Y(z.alto);
-    doc.save();
-    doc.rect(zx, zy, zw, zh).fillOpacity(0.72).fill('#ffffff');
-    doc.fillOpacity(1);
+    P.push({ t: 'rect', x: zx, y: zy, w: zw, h: zh, fill: '#ffffff', op: 0.72 });
     const fs = pt(2.2), txt = 'Ya no disponible';
-    doc.font('Helvetica-Bold').fontSize(fs);
-    const tw = doc.widthOfString(txt), pw = tw + fs * 1.4, ph = fs * 1.5;
-    const cx = zx + zw / 2, cyy = zy + zh / 2;
-    doc.rotate(-8, { origin: [cx, cyy] });
-    doc.roundedRect(cx - pw / 2, cyy - ph / 2, pw, ph, fs * 0.4).fill('#b91c1c');
-    doc.fillColor('#ffffff').text(txt, cx - tw / 2, cyy - fs * 0.5, { lineBreak: false });
+    const tw = _anchoTextoEtq(txt, fs, true), pw = tw + fs * 1.4, ph = fs * 1.5;
+    const cx = zx + zw / 2, cyy = zy + zh / 2, rot = { a: -8, cx, cy: cyy };
+    P.push({ t: 'rect', x: cx - pw / 2, y: cyy - ph / 2, w: pw, h: ph, r: fs * 0.4, fill: '#b91c1c', rot });
+    P.push({ t: 'text', x: cx - tw / 2, y: cyy + fs * BASE, s: txt, size: fs, bold: true, color: '#ffffff', rot });
+  }
+  return P;
+}
+
+// Pintor PDF (pdfkit, en vector: el texto sale nítido a cualquier zoom).
+function _pintarEtiquetaPdf(doc: any, E: any, pageW: number, pageH: number): void {
+  for (const p of _disenoEtiqueta(E, pageW, pageH)) {
+    doc.save();
+    if (p.rot) doc.rotate(p.rot.a, { origin: [p.rot.cx, p.rot.cy] });
+    if (p.t === 'rect') {
+      if (p.r) doc.roundedRect(p.x, p.y, p.w, p.h, p.r); else doc.rect(p.x, p.y, p.w, p.h);
+      if (p.op != null) doc.fillOpacity(p.op);
+      if (p.stroke) doc.lineWidth(p.lw || 1).fillAndStroke(p.fill, p.stroke); else doc.fill(p.fill);
+    } else {
+      doc.font(p.bold ? 'Helvetica-Bold' : 'Helvetica').fontSize(p.size).fillColor(p.color)
+        .text(p.s, p.x, p.y, { lineBreak: false, baseline: 'alphabetic' });
+    }
     doc.restore();
+  }
+}
+
+// Pintor IMAGEN: SVG del tamaño de la lámina (W×H píxeles) para componer encima con sharp.
+function _svgEtiqueta(E: any, W: number, H: number): string {
+  const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const n = (v: number) => (Math.round(v * 100) / 100).toString();
+  const els = _disenoEtiqueta(E, W, H).map(p => {
+    const rot = p.rot ? ` transform="rotate(${p.rot.a} ${n(p.rot.cx)} ${n(p.rot.cy)})"` : '';
+    if (p.t === 'rect') {
+      return `<rect x="${n(p.x)}" y="${n(p.y)}" width="${n(p.w)}" height="${n(p.h)}"${p.r ? ` rx="${n(p.r)}"` : ''} fill="${p.fill}"`
+        + (p.op != null ? ` fill-opacity="${p.op}"` : '') + (p.stroke ? ` stroke="${p.stroke}" stroke-width="${n(p.lw || 1)}"` : '') + `${rot}/>`;
+    }
+    return `<text x="${n(p.x)}" y="${n(p.y)}" font-family="Liberation Sans, Arial, Helvetica, DejaVu Sans, sans-serif" font-weight="${p.bold ? 700 : 400}"`
+      + ` font-size="${n(p.size)}" fill="${p.color}" xml:space="preserve"${rot}>${esc(p.s)}</text>`;
+  }).join('');
+  return `<svg width="${W}" height="${H}" xmlns="http://www.w3.org/2000/svg">${els}</svg>`;
+}
+
+// Pone la etiqueta encima de una lámina ya montada (PNG). Si algo falla, la lámina tal cual.
+async function _ponerEtiquetaEnImagen(buf: Buffer, E: any): Promise<Buffer> {
+  try {
+    const m = await sharp(buf).metadata();
+    const W = m.width || 0, H = m.height || 0;
+    if (!W || !H) return buf;
+    return await sharp(buf).composite([{ input: Buffer.from(_svgEtiqueta(E, W, H)), top: 0, left: 0 }]).png().toBuffer();
+  } catch (e) {
+    console.error('[etiqueta-imagen] Fallo:', (e as Error).message);
+    return buf;
   }
 }
 
@@ -11564,8 +11631,14 @@ async function recomponerLaminaHoy(sheetId: number, tarifa: number, sinRecuadros
 app.get('/api/sheets/:id/recompuesta', verifyToken, async (req: AuthRequest, res: Response) => {
   try {
     const tarifa = Number(req.query.tarifa) || 1;
-    const buf = await recomponerLaminaHoy(Number(req.params.id), tarifa);
+    const sid = Number(req.params.id);
+    // v349: con la etiqueta nueva (catálogo 'activa', o el admin probándola) va su etiqueta
+    // en lugar de la reescritura antigua de precios.
+    let E: any = null;
+    try { E = await _etiquetaPdfSiToca(sid, _verPruebaEtiqueta(req)); } catch (_) { E = null; }
+    let buf = await recomponerLaminaHoy(sid, tarifa, !!E);
     if (!buf) { res.status(404).json({ success: false, error: 'Lamina o imagen no encontrada' }); return; }
+    if (E) buf = await _ponerEtiquetaEnImagen(buf, E);
     res.setHeader('Content-Type', 'image/png');
     res.setHeader('Cache-Control', 'no-store'); // los precios cambian
     res.send(buf);
