@@ -5293,6 +5293,10 @@ function pintarEtiquetaNueva() {
     s.textContent = (r.campo === 'pvpr' ? 'PVPR ' : 'PVL ') + _etqEur(val);
     s.style.fontSize = px(E.tam_pildora * 0.78);
     p.appendChild(s);
+    // No pasa de su hueco (1,4 veces el recuadro): si no cabe, letra más pequeña. Con precios
+    // impresos grandes las píldoras se pisaban unas a otras (lámina de bolsas, 4-dic).
+    const maxW = p.clientWidth, sw = s.offsetWidth;
+    if (maxW > 0 && sw > maxW) s.style.fontSize = (parseFloat(s.style.fontSize) * maxW / sw).toFixed(1) + 'px';
   });
   // 2) BLOQUES completos (CN, PVL, PVPR, oferta, IVA) con sus tapas.
   (E.bloques || []).forEach(b => {

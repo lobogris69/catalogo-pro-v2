@@ -10762,8 +10762,17 @@ function _pintarEtiquetaPdf(doc: any, E: any, pageW: number, pageH: number): voi
   const pt = (rel: number) => Number(rel) / 100 * pageW;
   const eur = (n: number) => _fmtEurEtq(Number(n));
   const D = E.datos || {};
+  // pdfkit no entiende «rgb(…)» (así se guarda el color de fondo de los recuadros): lo
+  // pintaba NEGRO. Se pasa a [r,g,b]; cualquier cosa rara, blanco.
+  const col = (c: any): any => {
+    const s = String(c || '').trim();
+    const m = s.match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+    if (m) return [Number(m[1]), Number(m[2]), Number(m[3])];
+    if (/^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(s)) return s;
+    return '#ffffff';
+  };
   const tapa = (x: number, y: number, w: number, h: number, color: string) => {
-    doc.save(); doc.rect(X(x), Y(y), X(w), Y(h)).fill(color || '#ffffff'); doc.restore();
+    doc.save(); doc.rect(X(x), Y(y), X(w), Y(h)).fill(col(color)); doc.restore();
   };
   const conBloque = new Set((E.bloques || [])
     .filter((b: any) => b.product_id && /(^|,)(pvl|pvpr)(,|$)/.test(String(b.lineas || 'cn,pvl,pvpr,oferta,iva')))
@@ -10777,10 +10786,15 @@ function _pintarEtiquetaPdf(doc: any, E: any, pageW: number, pageH: number): voi
     const val = r.campo === 'pvpr' ? d.pvpr : d.pvl;
     if (val == null) continue;
     tapa(x, y, w, h, r.color_fondo);
-    const fs = pt(E.tam_pildora * 0.78);
+    let fs = pt(E.tam_pildora * 0.78);
     const txt = (r.campo === 'pvpr' ? 'PVPR ' : 'PVL ') + eur(val);
     doc.save();
     doc.font('Helvetica-Bold').fontSize(fs);
+    // La píldora no pasa de 1,4 veces el recuadro (lo mismo que el visor): si no cabe, se
+    // encoge la letra. Si no, en láminas de precios grandes se pisaban unas a otras.
+    const maxW = X(w * 1.4);
+    const pw0 = doc.widthOfString(txt) + fs * 0.9;
+    if (pw0 > maxW) { fs = fs * maxW / pw0; doc.fontSize(fs); }
     const tw = doc.widthOfString(txt);
     const pw = tw + fs * 0.9, ph = fs * 1.31;
     const px = X(x), py = Y(y) + Y(h) / 2 - ph / 2;
