@@ -10769,7 +10769,13 @@ function _valorPildora(r: any, val: any, pvprSage?: any, pvl?: any): number | nu
 }
 
 // Posiciones y datos de la etiqueta de una lámina (lo comparten el visor y el PDF).
-async function _cargarEtiquetaLamina(sheetId: number): Promise<{ tam_pildora: number; pildoras: any[]; ofertas: any[]; bloques: any[]; zonas_baja: any[]; datos: Record<number, any>; tablas: any[] }> {
+async function _cargarEtiquetaLamina(sheetId: number): Promise<{ tam_pildora: number; pildoras: any[]; ofertas: any[]; bloques: any[]; zonas_baja: any[]; datos: Record<number, any>; tablas: any[]; excluida?: boolean }> {
+    // v362 (Fernando, 7-dic): la marca «no tocar precios» de la lámina manda también en la etiqueta
+    // nueva: ni pastillas, ni bloques, ni tablas, ni velo de baja. Visor, PDF e imagen salen de aquí.
+    const ex = await pool.query('SELECT precios_excluida FROM sheets WHERE id=$1', [sheetId]);
+    if (ex.rows[0]?.precios_excluida) {
+      return { tam_pildora: 1.8, pildoras: [], ofertas: [], bloques: [], zonas_baja: [], datos: {}, tablas: [], excluida: true };
+    }
     const todos = (await pool.query(
       `SELECT id, product_id, campo, x, y, ancho, alto, tam_rel, color_fondo, en_forma, divisor, rotulo_pvpr FROM lamina_recuadro
         WHERE sheet_id = $1 AND activo AND campo IN ('pvf','pvpr','oferta') ORDER BY id`, [sheetId])).rows;
