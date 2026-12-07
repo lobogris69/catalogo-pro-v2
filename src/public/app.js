@@ -5347,6 +5347,13 @@ function _rellenarBloqueEtiqueta(div, b, d) {
   div.innerHTML = h.join('');
 }
 
+// v361 Tamaño de partida: el común de la lámina (mediana), salvo un precio mucho mayor (×1,6)
+// o menor (÷1,6) que el resto, que lleva el suyo. Misma regla que el PDF (index.ts).
+function _tamBasePildora(r, mediana) {
+  const t = Number(r && r.tam_rel) || 0, m = Number(mediana) || 1.8;
+  return t > 0 && (t > m * 1.6 || t < m / 1.6) ? t : m;
+}
+
 // Ancho máximo (en %) de una píldora: 1,4 veces su recuadro, sin pasar del borde ni del
 // comienzo del siguiente precio de la misma fila. Misma regla que el PDF (index.ts).
 function _anchoMaxPildora(r, todas) {
@@ -5432,17 +5439,26 @@ function pintarEtiquetaNueva() {
     const s = document.createElement('span');
     s.textContent = (r.campo === 'pvpr' || r.rotulo_pvpr ? 'PVPR ' : 'PVL ') + _etqEur(val); // v357 SCR: PVPR guardado en el PVL
     // v360 pegatina (en_forma): su propio tamaño (no el común de la lámina). Mismo criterio que el PDF.
-    s.style.fontSize = px((forma && Number(r.tam_rel) > 0 ? Number(r.tam_rel) : E.tam_pildora) * 0.78);
+    // v361 un precio mucho mayor o menor que el resto lleva su propio tamaño (_tamBasePildora).
+    const base = forma && Number(r.tam_rel) > 0 ? Number(r.tam_rel) : _tamBasePildora(r, E.tam_pildora);
+    s.style.fontSize = px(base * 0.78);
     p.appendChild(s);
-    pintadas.push({ r, p, s });
+    pintadas.push({ r, p, s, base });
   });
   // No pasa de su hueco: si no cabe, letra más pequeña (lámina de bolsas, 4-dic). Y toda la
   // COLUMNA al mismo tamaño, el menor (Essity lámina 7: la 1.ª fila salía más grande). Misma
   // regla que el PDF (_disenoEtiqueta).
-  const fac = pintadas.map(q => { const mw = q.p.clientWidth, sw = q.s.offsetWidth; return (mw > 0 && sw > mw) ? mw / sw : 1; });
+  // v361 tampoco más alta que 1,5 veces su precio impreso (alto de la caja = 1,25 × recuadro).
+  const fac = pintadas.map(q => {
+    const mw = q.p.clientWidth, sw = q.s.offsetWidth;
+    let f = (mw > 0 && sw > mw) ? mw / sw : 1;
+    const mh = q.p.clientHeight * 1.2, sh = q.s.offsetHeight;
+    if (!q.r.en_forma && mh > 0 && sh > mh) f = Math.min(f, mh / sh);
+    return f;
+  });
   pintadas.forEach((q, i) => {
     // (una pegatina en_forma solo se ajusta a sí misma; no entra en la columna)
-    const f = q.r.en_forma ? fac[i] : Math.min(...pintadas.map((o, j) => !o.r.en_forma && Math.abs(Number(o.r.x) - Number(q.r.x)) < 1.5 ? fac[j] : 1));
+    const f = q.r.en_forma ? fac[i] : Math.min(...pintadas.map((o, j) => !o.r.en_forma && o.base === q.base && Math.abs(Number(o.r.x) - Number(q.r.x)) < 1.5 ? fac[j] : 1));
     if (f < 1) q.s.style.fontSize = (parseFloat(q.s.style.fontSize) * f).toFixed(1) + 'px';
   });
   // 1b) OFERTAS (v352): hueco exacto de la oferta impresa. Manda la ficha de bonificaciones:

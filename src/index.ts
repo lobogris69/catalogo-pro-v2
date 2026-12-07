@@ -10887,6 +10887,13 @@ function _verPruebaEtiqueta(req: AuthRequest): boolean {
   return esAdmin && String((req.query as any)?.etiqueta || '') === '1';
 }
 
+// v361 Tamaño de partida de una píldora: el común de la lámina (la mediana), salvo que su
+// precio impreso sea mucho mayor (×1,6) o menor (÷1,6): entonces el suyo. Misma regla en app.js.
+function _tamBasePildora(r: any, mediana: number): number {
+  const t = Number(r && r.tam_rel) || 0, m = Number(mediana) || 1.8;
+  return t > 0 && (t > m * 1.6 || t < m / 1.6) ? t : m;
+}
+
 // Ancho máximo (en % de la lámina) de una píldora: 1,4 veces su recuadro, sin pasar del
 // borde de la hoja ni del comienzo del siguiente precio de la misma fila. La misma regla
 // está en el visor (app.js, _anchoMaxPildora).
@@ -10993,14 +11000,21 @@ function _disenoEtiqueta(E: any, pageW: number, pageH: number): PrimEtq[] {
   const factorPropio = new Map<any, number>();
   // Los vecinos de una píldora incluyen las ofertas: el precio no se mete encima de la oferta de su fila.
   const vecinos = [...(E.pildoras || []), ...(E.ofertas || [])];
+  // v361 Letra de partida de cada píldora (_tamBasePildora): la común de la lámina, salvo un precio
+  // mucho mayor o menor que el resto (el 13,95 € grande de un rótulo), que lleva la suya. Y nunca
+  // más alta que 1,5 veces su precio impreso: si no, pisa la línea de arriba o la de abajo.
+  const fsDe = (r: any) => pt(_tamBasePildora(r, E.tam_pildora) * 0.78);
   for (const r of pintables) {
+    const f0 = fsDe(r);
     const maxW = r.en_forma ? X(Number(r.ancho)) : X(_anchoMaxPildora(r, vecinos));
-    const pw0 = _anchoTextoEtq(txtPildora(r)!, fsBase, true) + fsBase * 0.9;
-    factorPropio.set(r, Math.min(1, maxW / pw0));
+    const pw0 = _anchoTextoEtq(txtPildora(r)!, f0, true) + f0 * 0.9;
+    const maxH = r.en_forma ? Infinity : Y(Number(r.alto)) * 1.5;
+    factorPropio.set(r, Math.min(1, maxW / pw0, maxH / (f0 * 1.31)));
   }
   const factorColumna = (r: any) => Math.min(...pintables
-    .filter((o: any) => !o.en_forma && Math.abs(Number(o.x) - Number(r.x)) < 1.5)
+    .filter((o: any) => !o.en_forma && Math.abs(Number(o.x) - Number(r.x)) < 1.5 && fsDe(o) === fsDe(r))
     .map((o: any) => factorPropio.get(o) ?? 1));
+  const PP: PrimEtq[] = [];   // píldoras: se añaden a P cuando ya están todas las tapas
   for (const r of (E.pildoras || [])) {
     if (enTabla(r)) continue;
     // v354 en_forma: caja exacta y redondeada (precio dentro de un círculo); si no, la tapa
@@ -11023,17 +11037,21 @@ function _disenoEtiqueta(E: any, pageW: number, pageH: number): PrimEtq[] {
     const txt = (r.campo === 'pvpr' || r.rotulo_pvpr ? 'PVPR ' : 'PVL ') + eur(val);
     // No pasa de su hueco (ver _anchoMaxPildora) y toda su columna va al mismo tamaño.
     // v360 pegatina (en_forma): su propio tamaño, sin pasar del ancho de la pegatina.
-    let fs = fsBase * Math.min(1, factorColumna(r));
+    let fs = fsDe(r) * Math.min(1, factorColumna(r));
     if (forma && Number(r.tam_rel) > 0) {
       const f0 = pt(Number(r.tam_rel) * 0.78);
       fs = f0 * Math.min(1, X(w) * 0.92 / (_anchoTextoEtq(txt, f0, true) + f0 * 0.9));
     }
     const pw = _anchoTextoEtq(txt, fs, true) + fs * 0.9, ph = fs * 1.31;
     const px = forma ? X(x) + Math.max(0, (X(w) - pw) / 2) : X(x), py = Y(y) + Y(h) / 2 - ph / 2, o = fs * 0.08;
-    P.push({ t: 'rect', x: px - o, y: py - o, w: pw + 2 * o, h: ph + 2 * o, r: fs * 0.45 + o, fill: '#ffffff' });
-    P.push({ t: 'rect', x: px, y: py, w: pw, h: ph, r: fs * 0.45, fill: MAG });
-    P.push({ t: 'text', x: px + fs * 0.45, y: py + ph / 2 + fs * BASE, s: txt, size: fs, bold: true, color: '#ffffff' });
+    PP.push({ t: 'rect', x: px - o, y: py - o, w: pw + 2 * o, h: ph + 2 * o, r: fs * 0.45 + o, fill: '#ffffff' });
+    PP.push({ t: 'rect', x: px, y: py, w: pw, h: ph, r: fs * 0.45, fill: MAG });
+    PP.push({ t: 'text', x: px + fs * 0.45, y: py + ph / 2 + fs * BASE, s: txt, size: fs, bold: true, color: '#ffffff' });
   }
+  // v361 Primero TODAS las tapas y después todas las píldoras: antes cada píldora iba justo
+  // tras su tapa y la tapa del PVPR de debajo se comía media píldora del PVL (láminas 63,
+  // 139 y 202 del catálogo 4). Mismo orden en el visor (.etq-pildora con z-index).
+  P.push(...PP);
   // 1b) v352 OFERTAS: el recuadro 'oferta' es el hueco EXACTO de la oferta impresa. Manda la
   //     ficha de bonificaciones: si el artículo no está en ella, se deja lo impreso; si dice
   //     «sin bonificación», se tapa; si no, píldora granate con su texto (en varios renglones
@@ -11171,7 +11189,11 @@ async function _ponerEtiquetaEnImagen(buf: Buffer, E: any): Promise<Buffer> {
       capas.push({ input: img, left, top });
     }
     capas.push({ input: Buffer.from(_svgEtiqueta(E, W, H)), top: 0, left: 0 });
-    return await sharp(buf).composite(capas).png().toBuffer();
+    // v361 Sobre BLANCO: 69 láminas tienen fondo transparente y las tapas son blancas. En un
+    // visor oscuro (WhatsApp en modo oscuro) el fondo salía negro y cada tapa, un parche blanco.
+    // El visor y el PDF ya las ponen sobre blanco; la imagen descargada, también.
+    const conCapas = await sharp(buf).composite(capas).png().toBuffer();
+    return await sharp(conCapas).flatten({ background: '#ffffff' }).png().toBuffer();
   } catch (e) {
     console.error('[etiqueta-imagen] Fallo:', (e as Error).message);
     return buf;
