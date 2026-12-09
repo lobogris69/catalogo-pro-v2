@@ -5475,7 +5475,7 @@ function pintarEtiquetaNueva() {
     const p = add('etq-pildora', x, y, forma ? w : _anchoMaxPildora(r, [...(E.pildoras || []), ...(E.ofertas || [])]), h);
     if (forma) p.style.justifyContent = 'center';
     const s = document.createElement('span');
-    s.textContent = (r.campo === 'pvpr' || r.rotulo_pvpr ? 'PVPR ' : 'PVL ') + _etqEur(val); // v357 SCR: PVPR guardado en el PVL
+    s.textContent = (r.sin_rotulo ? '' : r.campo === 'pvpr' || r.rotulo_pvpr ? 'PVPR ' : 'PVL ') + _etqEur(val); // v357 SCR: PVPR guardado en el PVL; v377 sin_rotulo: tabla con cabecera P.V.L.
     // v360 pegatina (en_forma): su propio tamaño (no el común de la lámina). Mismo criterio que el PDF.
     // v361 un precio mucho mayor o menor que el resto lleva su propio tamaño (_tamBasePildora).
     const base = forma && Number(r.tam_rel) > 0 ? Number(r.tam_rel) : _tamBasePildora(r, E.tam_pildora);
