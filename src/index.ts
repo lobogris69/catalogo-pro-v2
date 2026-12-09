@@ -1529,6 +1529,9 @@ async function initDB(): Promise<void> {
       -- v379 color propio de la píldora (VCS: PVPR en azul bajo el PVL, 9-dic). color_fondo = 'none':
       --   píldora sin tapa (va en un hueco vacío, no encima de un precio impreso).
       ALTER TABLE lamina_recuadro ADD COLUMN IF NOT EXISTS color_pildora VARCHAR(20);
+      -- v387 Hasta dónde puede crecer la pastilla a la derecha (en % de ancho desde x): lo mide
+      -- la etiqueta automática (empieza la oferta impresa). NULL = sin límite propio.
+      ALTER TABLE lamina_recuadro ADD COLUMN IF NOT EXISTS ancho_max NUMERIC(7,3);
       -- v371 la píldora PVPR pinta SIEMPRE su valor_impreso, aunque Sage tenga uno mayor (precio de
       --   campaña de la lámina: Exdol Cold 8,50 €, lámina 165, decisión de Fernando 9-dic).
       ALTER TABLE lamina_recuadro ADD COLUMN IF NOT EXISTS manda_impreso BOOLEAN NOT NULL DEFAULT FALSE;
@@ -6518,7 +6521,7 @@ async function _tamPildoraCatalogo(catalogId: number): Promise<number | null> {
 // ±0,6 % de alto; el bloque se corta en el primer hueco blanco de ≥ 0,35 % del ancho, así no se
 // come la píldora de oferta de al lado. Una píldora oscura («PVP 9,08 €») es UN bloque. Devuelve
 // los bordes en % o null si en ±3 % no hay tinta.
-function _cajaPorTinta(m: { data: Buffer; W: number; H: number }, cx: number, cy: number): { x0: number; x1: number; y0: number; y1: number } | null {
+function _cajaPorTinta(m: { data: Buffer; W: number; H: number }, cx: number, cy: number): { x0: number; x1: number; y0: number; y1: number; xSig: number | null } | null {
   const { data, W, H } = m;
   const px = (x: number, y: number) => data[y * W + x];
   const yc = Math.round(cy / 100 * H), bandaY = Math.max(2, Math.round(0.006 * H));
@@ -6549,7 +6552,10 @@ function _cajaPorTinta(m: { data: Buffer; W: number; H: number }, cx: number, cy
   for (let j = yc; j >= Math.max(0, yc - Math.round(0.03 * H)); j--) { if (filaTinta(j)) { y0 = j; blanco = 0; } else if (++blanco >= huecoY) break; }
   blanco = 0;
   for (let j = yc; j <= Math.min(H - 1, yc + Math.round(0.03 * H)); j++) { if (filaTinta(j)) { y1 = j; blanco = 0; } else if (++blanco >= huecoY) break; }
-  const r = { x0: x0 / W * 100, x1: (x1 + 1) / W * 100, y0: y0 / H * 100, y1: (y1 + 1) / H * 100 };
+  // v387 Dónde empieza lo siguiente impreso a la derecha en la misma franja (la oferta): límite.
+  let xSig: number | null = null;
+  for (let i = x1 + 1; i < Math.min(W, x1 + Math.round(0.15 * W)); i++) if (tinta(i, ya, yb)) { xSig = i / W * 100; break; }
+  const r = { x0: x0 / W * 100, x1: (x1 + 1) / W * 100, y0: y0 / H * 100, y1: (y1 + 1) / H * 100, xSig };
   if (r.x1 - r.x0 < 0.5 || r.x1 - r.x0 > 30 || r.y1 - r.y0 < 0.3 || r.y1 - r.y0 > 6) return null;
   return r;
 }
@@ -11339,7 +11345,7 @@ async function _cargarEtiquetaLamina(sheetId: number): Promise<{ tam_pildora: nu
       return { tam_pildora: 1.8, pildoras: [], ofertas: [], bloques: [], zonas_baja: [], datos: {}, tablas: [], excluida: true };
     }
     const todos = (await pool.query(
-      `SELECT id, product_id, campo, x, y, ancho, alto, tam_rel, color_fondo, en_forma, divisor, rotulo_pvpr, sin_rotulo, color_pildora, valor_impreso, manda_impreso FROM lamina_recuadro
+      `SELECT id, product_id, campo, x, y, ancho, alto, tam_rel, color_fondo, en_forma, divisor, rotulo_pvpr, sin_rotulo, color_pildora, ancho_max, valor_impreso, manda_impreso FROM lamina_recuadro
         WHERE sheet_id = $1 AND activo AND campo IN ('pvf','pvpr','oferta') ORDER BY id`, [sheetId])).rows;
     // v352 los recuadros 'oferta' son el hueco de la oferta impresa (píldora granate de VCS).
     const rec = todos.filter((r: any) => r.campo !== 'oferta');
@@ -11486,6 +11492,7 @@ function _tamBasePildora(r: any, mediana: number): number {
 function _anchoMaxPildora(r: any, todas: any[]): number {
   const x = Number(r.x), y = Number(r.y), h = Number(r.alto);
   let lim = Math.min(x + Number(r.ancho) * 1.4, 100);
+  if (r.ancho_max != null && Number(r.ancho_max) > 0) lim = Math.min(lim, x + Number(r.ancho_max));   // v387
   for (const o of todas) {
     if (o === r) continue;
     const ox = Number(o.x), oy = Number(o.y), oh = Number(o.alto);
@@ -12002,7 +12009,8 @@ async function detectarPreciosLamina(sheetId: number, auto = false): Promise<any
           if (g) {
             // La tapa del visor mide ancho × 1,15 y alto × 1,25: se calcula para que tape justo el bloque.
             const alto = (g.y1 - g.y0) / 1.25, cy = (g.y0 + g.y1) / 2;
-            Object.assign(ref, { x: +g.x0.toFixed(3), ancho: +((g.x1 - g.x0) / 1.15).toFixed(3), alto: +alto.toFixed(3), y: +(cy - alto / 2).toFixed(3) });
+            Object.assign(ref, { x: +g.x0.toFixed(3), ancho: +((g.x1 - g.x0) / 1.15).toFixed(3), alto: +alto.toFixed(3), y: +(cy - alto / 2).toFixed(3),
+              ancho_max: g.xSig != null ? +Math.max(g.x1 - g.x0, g.xSig - 0.3 - g.x0).toFixed(3) : null });
           }
           if (tamAuto) ref.tam_rel = tamAuto;
         }
@@ -12068,11 +12076,11 @@ async function detectarPreciosLamina(sheetId: number, auto = false): Promise<any
         const ref = a.u.ref;
         const ins = await pool.query(
           `INSERT INTO lamina_recuadro
-            (sheet_id, zone_id, product_id, campo, x, y, ancho, alto, color_fondo, color_texto, tam_rel, alinear, sep_decimal, origen, confianza, revisar, nota, valor_impreso)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'ia',$14,$15,$16,$17) RETURNING id`,
+            (sheet_id, zone_id, product_id, campo, x, y, ancho, alto, color_fondo, color_texto, tam_rel, alinear, sep_decimal, origen, confianza, revisar, nota, valor_impreso, ancho_max)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'ia',$14,$15,$16,$17,$18) RETURNING id`,
           [sheetId, z.zone_id, z.product_id, a.campo,
            ref.x, ref.y, ref.ancho, ref.alto, ref.color_fondo, ref.color_texto, ref.tam_rel, ref.alinear, sepLamina,
-           Math.max(0, a.conf), a.revisar, a.nota.join('; ').slice(0, 200) || null, a.u.valorIA]);
+           Math.max(0, a.conf), a.revisar, a.nota.join('; ').slice(0, 200) || null, a.u.valorIA, ref.ancho_max ?? null]);
         creados++; if (a.revisar) con_revisar++;
         detalle.push({ product_id: z.product_id, codigo: z.producto_codigo, campo: a.campo, confianza: Math.max(0, a.conf), revisar: a.revisar, nota: a.nota.join('; '), recuadro_id: ins.rows[0].id });
       }

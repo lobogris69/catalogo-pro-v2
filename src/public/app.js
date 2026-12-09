@@ -4,7 +4,7 @@
 // Versión visible de la app. IMPORTANTE: subirla a la vez que CACHE_VERSION en
 // sw.js (app.js y sw.js se cachean juntos en el shell del SW, así que esta
 // constante refleja la versión REALMENTE cargada, no la última del servidor).
-const APP_VERSION = 'v386 · 9 dic 2026';
+const APP_VERSION = 'v387 · 9 dic 2026';
 const API = '';
 
 // ============================================================================
@@ -5397,6 +5397,7 @@ function _tamBasePildora(r, mediana) {
 function _anchoMaxPildora(r, todas) {
   const x = Number(r.x), y = Number(r.y), h = Number(r.alto);
   let lim = Math.min(x + Number(r.ancho) * 1.4, 100);
+  if (r.ancho_max != null && Number(r.ancho_max) > 0) lim = Math.min(lim, x + Number(r.ancho_max));   // v387
   todas.forEach(o => {
     if (o === r) return;
     const ox = Number(o.x), oy = Number(o.y), oh = Number(o.alto);
