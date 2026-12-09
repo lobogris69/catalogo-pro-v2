@@ -11894,13 +11894,25 @@ async function detectarPreciosLamina(sheetId: number): Promise<any> {
 
     let creados = 0, con_revisar = 0; const detalle: any[] = [];
     for (const z of zonas) {
-      const dets = porZona.get(z.zone_id) || [];
+      let dets = porZona.get(z.zone_id) || [];
       if (!dets.length) continue;
+      // v384 Tarjeta con varios tamaños (VCS gel-champú 100 ml y 500 ml): la zona es de UN
+      // artículo, pero le caen los precios de los dos. Si alguno se parece (±25 %) a un precio
+      // de la BD del artículo, los que no se parecen son de otro artículo y se descartan.
+      if (dets.length > 1) {
+        const bd = [z.bd_pvf, z.bd_pvpr].map((v: any) => Number(v)).filter((v: number) => v > 0);
+        const cerca = (d: any) => typeof d.valor === 'number' && bd.some((b: number) => Math.abs(d.valor - b) / b <= 0.25);
+        if (bd.length && dets.some(cerca)) { descartados_fuera += dets.filter(d => !cerca(d)).length; dets = dets.filter(cerca); }
+      }
       // Refinar cada precio de esta zona, RECORTANDO a la zona (+margen para el precio que
       // cae justo bajo el recuadro). El margen es pequeño: no llega a la fila vecina (~28%).
-      const clip = { x: z.x - 1, y: z.y - 1, ancho: z.ancho + 2, alto: z.alto + 5 };
+      const clipZona = { x: z.x - 1, y: z.y - 1, ancho: z.ancho + 2, alto: z.alto + 5 };
       const refs: any[] = [];
       for (const d of dets) {
+        // v384 El precio ya se ha asignado a esta zona (columna + cercanía): el recorte se
+        // amplía para contenerlo entero aunque caiga algo más abajo del margen (VCS: 8,44 € en y 96 %).
+        const bajo = Math.max(clipZona.y + clipZona.alto, d.box.y + d.box.height + 1);
+        const clip = { ...clipZona, alto: bajo - clipZona.y };
         const ref = await refinarRecuadroPrecio(abs, { x: d.box.x, y: d.box.y, ancho: d.box.width, alto: d.box.height }, clip);
         if (ref) refs.push({ ref, valorIA: (typeof d.valor === 'number' ? d.valor : null), tipoIA: d.tipo, cnIA: soloDig(d.codigo_nacional) });
       }
