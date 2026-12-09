@@ -4,7 +4,7 @@
 // Versión visible de la app. IMPORTANTE: subirla a la vez que CACHE_VERSION en
 // sw.js (app.js y sw.js se cachean juntos en el shell del SW, así que esta
 // constante refleja la versión REALMENTE cargada, no la última del servidor).
-const APP_VERSION = 'v368 · 9 dic 2026';
+const APP_VERSION = 'v369 · 9 dic 2026';
 const API = '';
 
 // ============================================================================
@@ -5173,6 +5173,23 @@ function cargarConfigPrecios() {
 // El PVPR de Sage del expositor puede ser el del expositor entero (se divide) o ya el de la
 // unidad (conos Silvestre: PVL 52,50 y PVPR 13,75): si solo supera al PVL de la unidad, va tal
 // cual. Mismo cálculo que _valorPildora del servidor.
+// v369 Descarga la lista «PVPR lámina > Sage» (CSV para la oficina).
+async function descargarPvprLaminaMayor(btn) {
+  const txt = btn ? btn.textContent : '';
+  try {
+    if (btn) { btn.disabled = true; btn.textContent = 'Preparando…'; }
+    const headers = {}; if (token) headers['Authorization'] = 'Bearer ' + token;
+    const r = await fetch(API + '/api/admin/pvpr-lamina-mayor?csv=1', { headers });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const url = URL.createObjectURL(await r.blob());
+    const a = document.createElement('a');
+    a.href = url; a.download = 'pvpr-lamina-mayor-' + new Date().toISOString().slice(0, 10) + '.csv';
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  } catch (e) { alert('No se pudo descargar la lista: ' + e.message); }
+  finally { if (btn) { btn.disabled = false; btn.textContent = txt; } }
+}
+
 // v368 PVPR impreso en la lámina (valor_impreso): manda el mayor de los dos, salvo que el impreso
 // no supere al PVL (lámina vieja). Mismo cálculo que _valorPildora del servidor.
 function _valorPildoraEtq(r, val, pvprSage, pvl) {
@@ -16634,6 +16651,7 @@ async function renderListaProductos() {
           <button class="btn btn-secondary btn-pequeno" onclick="abrirModalImportarProductos()">📊 Importar Excel Sage</button>${ayuda('Sube el Excel exportado de Sage. Detecta productos nuevos, cambios de precio y bajas. Muestra un resumen ANTES de aplicar para que revises los cambios. Idempotente: puedes subir el mismo Excel varias veces sin duplicar.')}
           <button class="btn btn-primary btn-pequeno" onclick="abrirModalNuevoProducto()">+ Nuevo (expositor/promo)</button>${ayuda('Crea productos manuales que no vienen del Excel de Sage (expositores, promociones internas, etc).')}
           <button class="btn btn-pequeno" id="btn-pendientes-alta" style="background:#f5f3ff;color:#6d28d9;font-weight:700" onclick="abrirPendientesDeAlta()">⏳ Pendientes de alta</button>${ayuda('Productos que ya están en las láminas pero que administración todavía no ha dado de alta en Sage. Desde ahí puedes mandarles la lista y, cuando estén dados de alta, enlazarlos de un clic.')}
+          ${esAdminReal() ? `<button class="btn btn-pequeno" style="background:#fce7f3;color:#9d174d;font-weight:700" onclick="descargarPvprLaminaMayor(this)">🏷️ PVPR lámina &gt; Sage (CSV)</button>${ayuda('Artículos cuyo PVPR impreso en la lámina es MAYOR que el de Sage. La etiqueta ya pinta el de la lámina; esta lista es para que la oficina lo suba en Sage. Cuando lo corrigen, salen solos de la lista. Cada mañana llega por Telegram un resumen con los corregidos y los nuevos.')}` : ''}
         </div>
       </div>
 

@@ -2121,7 +2121,7 @@ app.get('/api/health', async (_req, res) => {
       // Marca del build: se sube A MANO en cada cambio de BACKEND. Sin esto no hay
       // forma de saber si Railway ya sirve el codigo nuevo (el APP_VERSION del
       // frontend solo delata los cambios de app.js) y se acaba depurando a ciegas.
-      build: 'v368-pvpr-impreso-manda-9dic',
+      build: 'v369-aviso-pvpr-lamina-9dic',
       service: 'CatalogPRO v2',
       db_ms: Date.now() - t0,
       uptime_s: Math.round(process.uptime()),
@@ -9664,6 +9664,90 @@ app.post('/api/admin/aviso-productos-nuevos', verifyToken, requireRealAdmin, asy
   catch (e) { res.status(500).json({ success: false, error: (e as Error).message }); }
 });
 setInterval(() => { avisarProductosNuevosSage().catch((e) => console.warn('[aviso nuevos Sage]', e.message)); }, 15 * 60 * 1000).unref();
+
+// v369 (Fernando, 9-dic) «Ir a la par» con Sage. Desde la v368 la pastilla PVPR pinta el MAYOR
+// entre el impreso en la lámina (lamina_recuadro.valor_impreso) y Sage. Esta lista son los
+// artículos en los que la lámina va por ENCIMA de Sage: lo que la oficina tiene que subir en Sage.
+// Cuando lo corrigen, el artículo sale solo de la lista. Las píldoras con divisor (unidad de un
+// expositor) no entran: su PVPR de Sage es el del expositor, no se compara igual.
+async function listaPvprLaminaMayor(): Promise<any[]> {
+  return (await pool.query(
+    `SELECT p.id, p.codigo, p.nombre, ${SQL_NOMBRE_PROVEEDOR('p.codigo_proveedor')} AS prov,
+            COALESCE(NULLIF(p.precio_pvf_1, 0), p.precio_pvf)::float AS pvl,
+            COALESCE(NULLIF(p.precio_pvpr_1, 0), p.precio_pvp)::float AS pvpr_sage,
+            MAX(r.valor_impreso)::float AS pvpr_lamina,
+            STRING_AGG(DISTINCT s.numero_fijo::text, ', ') AS laminas
+       FROM lamina_recuadro r
+       JOIN sheets s ON s.id = r.sheet_id AND s.retirada_at IS NULL AND NOT COALESCE(s.precios_excluida, FALSE)
+       JOIN products p ON p.id = r.product_id AND p.activo AND NOT COALESCE(p.es_baja, FALSE)
+      WHERE r.activo AND r.campo = 'pvpr' AND r.valor_impreso > 0 AND COALESCE(r.divisor, 0) <= 1
+      GROUP BY p.id
+     HAVING MAX(r.valor_impreso) > COALESCE(NULLIF(p.precio_pvf_1, 0), p.precio_pvf, 0) + 0.005
+        AND MAX(r.valor_impreso) > COALESCE(NULLIF(p.precio_pvpr_1, 0), p.precio_pvp, 0) + 0.011
+      ORDER BY prov NULLS LAST, p.nombre`)).rows;
+}
+// Un resumen al día por Telegram (a partir de las 8:35): cuántos quedan, cuáles se han corregido
+// y cuáles son nuevos desde el aviso anterior. La lista completa, en el endpoint (CSV para la oficina).
+async function avisarPvprLaminaMayor(soloProbar = false): Promise<any> {
+  const ahora = new Date();
+  const hoy = ahora.toLocaleDateString('sv-SE', { timeZone: 'Europe/Madrid' });
+  const hm = ahora.toLocaleTimeString('es-ES', { timeZone: 'Europe/Madrid', hour: '2-digit', minute: '2-digit', hour12: false });
+  const cfg = await pool.query(`SELECT clave, valor FROM app_config WHERE clave IN ('aviso_pvpr_lamina_dia','aviso_pvpr_lamina_ids')`);
+  const val = (k: string) => (cfg.rows.find((x: any) => x.clave === k) || {}).valor;
+  if (!soloProbar && (val('aviso_pvpr_lamina_dia') === hoy || hm < '08:35')) return { enviado: false };
+  const lista = await listaPvprLaminaMayor();
+  let antes: number[] | null = null;
+  try { antes = val('aviso_pvpr_lamina_ids') ? JSON.parse(val('aviso_pvpr_lamina_ids')) : null; } catch { antes = null; }
+  const ahoraIds = lista.map((x: any) => Number(x.id));
+  const setA = new Set(antes || []), setH = new Set(ahoraIds);
+  const nuevos = antes ? lista.filter((x: any) => !setA.has(Number(x.id))) : [];
+  const corregidos = antes ? (antes as number[]).filter(id => !setH.has(id)).length : 0;
+  const limpio = (s: any) => String(s || '').replace(/[*_`\[\]]/g, '');
+  const eur = (v: any) => (v == null || !(Number(v) > 0)) ? '—' : Number(v).toFixed(2).replace('.', ',') + ' €';
+  const porProv: Record<string, number> = {};
+  lista.forEach((x: any) => { const k = limpio(x.prov) || 'sin proveedor'; porProv[k] = (porProv[k] || 0) + 1; });
+  const top = Object.entries(porProv).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([k, n]) => `${k} ${n}`).join(' · ');
+  const MAX = 15;
+  const lineasNuevos = nuevos.slice(0, MAX).map((x: any) =>
+    `• ${limpio(x.nombre)} (${limpio(x.codigo)}) · lámina ${x.laminas} · impreso ${eur(x.pvpr_lamina)} · Sage ${eur(x.pvpr_sage)}`);
+  const mensaje = `🏷️ *PVPR: la lámina va por encima de Sage* (${lista.length} artículos)\n` +
+    (antes ? `Desde el último aviso: ${corregidos} corregidos en Sage, ${nuevos.length} nuevos.\n` : '') +
+    (top ? `Por proveedor: ${top}\n` : '') +
+    (lineasNuevos.length ? `\nNuevos:\n${lineasNuevos.join('\n')}${nuevos.length > MAX ? `\n… y ${nuevos.length - MAX} más` : ''}\n` : '') +
+    `\nLa etiqueta ya pinta el de la lámina. Lista completa para la oficina: Admin › «PVPR lámina > Sage» (CSV).`;
+  const marcar = async () => {
+    if (soloProbar) return;
+    await pool.query(
+      `INSERT INTO app_config (clave, valor) VALUES ('aviso_pvpr_lamina_dia', $1), ('aviso_pvpr_lamina_ids', $2)
+       ON CONFLICT (clave) DO UPDATE SET valor = EXCLUDED.valor, updated_at = NOW()`, [hoy, JSON.stringify(ahoraIds)]);
+  };
+  if (soloProbar) return { enviado: false, total: lista.length, nuevos: nuevos.length, corregidos, mensaje };
+  // Sin cambios respecto al aviso anterior: no se molesta (solo se mueve la marca del día).
+  if (antes && !nuevos.length && !corregidos) { await marcar(); return { enviado: false, total: lista.length, sin_cambios: true }; }
+  await enviarTelegramUso(mensaje);
+  await marcar();
+  return { enviado: true, total: lista.length, nuevos: nuevos.length, corregidos, mensaje };
+}
+// Lista completa (JSON, o CSV con ?csv=1 para pasarla a la oficina).
+app.get('/api/admin/pvpr-lamina-mayor', verifyToken, requireRealAdmin, async (req: AuthRequest, res: Response) => {
+  try {
+    const lista = await listaPvprLaminaMayor();
+    if (String(req.query.csv || '') !== '1') { res.json({ success: true, total: lista.length, lista }); return; }
+    const n = (v: any) => v == null ? '' : Number(v).toFixed(2).replace('.', ',');
+    const q = (s: any) => '"' + String(s ?? '').replace(/"/g, '""') + '"';
+    const filas = ['Proveedor;Código;Artículo;PVL Sage;PVPR Sage;PVPR lámina;Láminas',
+      ...lista.map((x: any) => [q(x.prov), q(x.codigo), q(x.nombre), n(x.pvl), n(x.pvpr_sage), n(x.pvpr_lamina), q(x.laminas)].join(';'))];
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="pvpr-lamina-mayor-${new Date().toISOString().slice(0, 10)}.csv"`);
+    res.send('﻿' + filas.join('\r\n'));
+  } catch (e) { res.status(500).json({ success: false, error: (e as Error).message }); }
+});
+// A mano: ?probar=1 devuelve el mensaje SIN enviarlo ni mover la marca.
+app.post('/api/admin/aviso-pvpr-lamina', verifyToken, requireRealAdmin, async (req: AuthRequest, res: Response) => {
+  try { res.json({ success: true, ...(await avisarPvprLaminaMayor(String(req.query.probar || '') === '1')) }); }
+  catch (e) { res.status(500).json({ success: false, error: (e as Error).message }); }
+});
+setInterval(() => { avisarPvprLaminaMayor().catch((e) => console.warn('[aviso PVPR lámina]', e.message)); }, 15 * 60 * 1000).unref();
 
 // Resumen por proveedor: los que han cambiado en el periodo y los del catalogo vigente que no.
 app.get('/api/admin/cambios-precios', verifyToken, requireRealAdmin, async (req: AuthRequest, res: Response) => {
