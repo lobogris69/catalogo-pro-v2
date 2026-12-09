@@ -4,7 +4,7 @@
 // Versión visible de la app. IMPORTANTE: subirla a la vez que CACHE_VERSION en
 // sw.js (app.js y sw.js se cachean juntos en el shell del SW, así que esta
 // constante refleja la versión REALMENTE cargada, no la última del servidor).
-const APP_VERSION = 'v367 · 9 dic 2026';
+const APP_VERSION = 'v368 · 9 dic 2026';
 const API = '';
 
 // ============================================================================
@@ -5173,7 +5173,19 @@ function cargarConfigPrecios() {
 // El PVPR de Sage del expositor puede ser el del expositor entero (se divide) o ya el de la
 // unidad (conos Silvestre: PVL 52,50 y PVPR 13,75): si solo supera al PVL de la unidad, va tal
 // cual. Mismo cálculo que _valorPildora del servidor.
+// v368 PVPR impreso en la lámina (valor_impreso): manda el mayor de los dos, salvo que el impreso
+// no supere al PVL (lámina vieja). Mismo cálculo que _valorPildora del servidor.
 function _valorPildoraEtq(r, val, pvprSage, pvl) {
+  const s = _valorPildoraEtqSage(r, val, pvprSage, pvl);
+  if (!r || r.campo !== 'pvpr' || r.valor_impreso == null || r.valor_impreso === '') return s;
+  const v = Number(r.valor_impreso);
+  if (!(v > 0)) return s;
+  const dv = Number(r.divisor) || 0, L = Number(pvl) || 0;
+  const Lu = dv > 1 ? L / dv : L;
+  if (Lu > 0 && v <= Lu + 0.005) return s;
+  return s == null ? v : Math.max(s, v);
+}
+function _valorPildoraEtqSage(r, val, pvprSage, pvl) {
   const dv = Number(r && r.divisor) || 0;
   if (r && r.campo === 'pvpr' && dv > 1 && pvprSage != null && pvprSage !== '' && Number(pvprSage) > 0) {
     const raw = Number(pvprSage), L = Number(pvl) || 0;

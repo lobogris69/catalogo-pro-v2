@@ -2121,7 +2121,7 @@ app.get('/api/health', async (_req, res) => {
       // Marca del build: se sube A MANO en cada cambio de BACKEND. Sin esto no hay
       // forma de saber si Railway ya sirve el codigo nuevo (el APP_VERSION del
       // frontend solo delata los cambios de app.js) y se acaba depurando a ciegas.
-      build: 'v367-pvpr-copiado-expositor-9dic',
+      build: 'v368-pvpr-impreso-manda-9dic',
       service: 'CatalogPRO v2',
       db_ms: Date.now() - t0,
       uptime_s: Math.round(process.uptime()),
@@ -10809,7 +10809,21 @@ app.get('/api/sheets/:sheetId/etiqueta-nueva', verifyToken, async (req: AuthRequ
 // (conos Silvestre: PVL 52,50 del expositor y PVPR 13,75 de una caja). Por eso se mira el PVPR
 // en bruto de Sage: si supera al PVL del expositor es el del expositor entero (se divide); si
 // solo supera al PVL de la unidad, ya es el de la unidad (va tal cual); si no, no vale.
+// v368 (Fernando, 9-dic) PVPR IMPRESO en la lámina (valor_impreso, leído con IA): manda el MAYOR
+// de los dos. Si la lámina pone más que Sage es que la oficina no lo ha actualizado; si Sage pone
+// más, es una subida posterior. Un impreso que no supera al PVL (de la unidad) no vale: la lámina
+// se quedó vieja tras una subida del PVL. Mismo cálculo en app.js (_valorPildoraEtq).
 function _valorPildora(r: any, val: any, pvprSage?: any, pvl?: any): number | null {
+  const s = _valorPildoraSage(r, val, pvprSage, pvl);
+  if (!r || r.campo !== 'pvpr' || r.valor_impreso == null || r.valor_impreso === '') return s;
+  const v = Number(r.valor_impreso);
+  if (!(v > 0)) return s;
+  const dv = Number(r.divisor) || 0, L = Number(pvl) || 0;
+  const Lu = dv > 1 ? L / dv : L;
+  if (Lu > 0 && v <= Lu + 0.005) return s;
+  return s == null ? v : Math.max(s, v);
+}
+function _valorPildoraSage(r: any, val: any, pvprSage?: any, pvl?: any): number | null {
   const dv0 = Number(r && r.divisor) || 0;
   if (r && r.campo === 'pvpr' && dv0 > 1 && pvprSage != null && pvprSage !== '' && Number(pvprSage) > 0) {
     const raw = Number(pvprSage), L = Number(pvl) || 0;
@@ -10835,7 +10849,7 @@ async function _cargarEtiquetaLamina(sheetId: number): Promise<{ tam_pildora: nu
       return { tam_pildora: 1.8, pildoras: [], ofertas: [], bloques: [], zonas_baja: [], datos: {}, tablas: [], excluida: true };
     }
     const todos = (await pool.query(
-      `SELECT id, product_id, campo, x, y, ancho, alto, tam_rel, color_fondo, en_forma, divisor, rotulo_pvpr FROM lamina_recuadro
+      `SELECT id, product_id, campo, x, y, ancho, alto, tam_rel, color_fondo, en_forma, divisor, rotulo_pvpr, valor_impreso FROM lamina_recuadro
         WHERE sheet_id = $1 AND activo AND campo IN ('pvf','pvpr','oferta') ORDER BY id`, [sheetId])).rows;
     // v352 los recuadros 'oferta' son el hueco de la oferta impresa (píldora granate de VCS).
     const rec = todos.filter((r: any) => r.campo !== 'oferta');
