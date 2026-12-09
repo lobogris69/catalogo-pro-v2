@@ -6458,17 +6458,21 @@ async function retomarColaEtiquetaAuto(): Promise<void> {
 // 198935.4 por 198395.4; 198839.3 por 198389.3, que TAMBIÉN cuadra con el dígito de control).
 // Si el leído no aparece, se prueban esas variantes (con 7 cifras, solo las que cuadran con su
 // dígito de control) y se acepta UNA sola, y solo si su nombre comparte 2 palabras con lo leído.
+// v388 Ampliado: no solo dos cifras vecinas; la IA también las reordena (198893.9 por 198389.3).
+// Se prueban TODAS las reordenaciones de las 4 últimas cifras del C.N. de 6 (las 2 primeras se
+// leen bien), como C.N. de 6 y con su dígito de control. El nombre decide (2 palabras).
 function _cnVariantesVecinas(cn: string | null): string[] {
   const d = String(cn || '').replace(/\D/g, '');
   if (d.length !== 6 && d.length !== 7) return [];
+  const d6 = d.slice(0, 6), pre = d6.slice(0, 2), resto = d6.slice(2).split('');
+  const perms = new Set<string>();
+  const perm = (a: string[], k: number) => {
+    if (k === a.length) { perms.add(a.join('')); return; }
+    for (let i = k; i < a.length; i++) { [a[k], a[i]] = [a[i], a[k]]; perm(a, k + 1); [a[k], a[i]] = [a[i], a[k]]; }
+  };
+  perm(resto, 0);
   const out: string[] = [];
-  for (let i = 0; i < d.length - 1; i++) {
-    const a = d.split(''); [a[i], a[i + 1]] = [a[i + 1], a[i]];
-    const s = a.join('');
-    if (s === d || out.includes(s)) continue;
-    if (s.length === 7 && cnConControl(s.slice(0, 6)) !== s) continue;
-    out.push(s);
-  }
+  perms.forEach(p => { const v = pre + p; if (v !== d6) { out.push(v); const c = cnConControl(v); if (c) out.push(c); } });
   return out;
 }
 async function _buscarPorCnCorregido(cn: string | null, descripcion: string | null, origen: string): Promise<number | null> {
@@ -6476,23 +6480,22 @@ async function _buscarPorCnCorregido(cn: string | null, descripcion: string | nu
   const pd = _palabras(String(descripcion || ''));
   if (!vs.length || pd.size < 2) return null;
   const parecido = (nombre: string) => { let n = 0; _palabras(nombre).forEach(w => { if (pd.has(w)) n++; }); return n >= 2; };
-  const hits = new Map<string, () => Promise<number | null>>();
-  for (const v of vs) {
-    const v6 = v.slice(0, 6);
-    const p = await pool.query(
-      `SELECT id, nombre FROM products WHERE codigo = ANY($1::text[]) OR codigo_alt_1 = ANY($1::text[]) OR codigo_alt_2 = ANY($1::text[])`, [[v, v6]]);
-    p.rows.filter((r: any) => parecido(r.nombre)).forEach((r: any) => hits.set('p' + r.id, async () => Number(r.id)));
-    const t = await pool.query(
-      `SELECT l.id, l.nombre FROM tarifa_lab_linea l JOIN tarifa_lab t ON t.id = l.tarifa_id AND t.activa
-        WHERE LEFT(regexp_replace(COALESCE(l.cn,''), '\\D', '', 'g'), 6) = $1`, [v6]);
-    t.rows.filter((r: any) => parecido(r.nombre)).forEach((r: any) => { if (![...hits.keys()].some(k => k.startsWith('p'))) hits.set('t' + v6, () => _articuloDesdeTarifa(v6, null, origen)); });
-  }
-  // Un mismo artículo puede salir por Sage y por la tarifa: manda Sage.
-  const deSage = [...hits.keys()].filter(k => k.startsWith('p'));
-  if (deSage.length === 1) return hits.get(deSage[0])!();
-  if (deSage.length > 1) return null;   // dudoso: no se inventa
-  const deTarifa = [...hits.keys()];
-  return deTarifa.length === 1 ? hits.get(deTarifa[0])!() : null;
+  const v6s = Array.from(new Set(vs.map(v => v.slice(0, 6))));
+  // 1) Tarifa (su cruce con Sage ya comprueba nombres): manda la línea enlazada.
+  const t = (await pool.query(
+    `SELECT l.id, l.nombre, l.product_id, LEFT(regexp_replace(COALESCE(l.cn,''), '\\D', '', 'g'), 6) AS cn6
+       FROM tarifa_lab_linea l JOIN tarifa_lab tl ON tl.id = l.tarifa_id AND tl.activa
+      WHERE LEFT(regexp_replace(COALESCE(l.cn,''), '\\D', '', 'g'), 6) = ANY($1::text[])`, [v6s])).rows.filter((r: any) => parecido(r.nombre));
+  const tArt = new Set(t.map((r: any) => r.product_id ? 'p' + r.product_id : 't' + r.cn6));
+  // 2) Sage por código exacto (6 o 7 cifras).
+  const p = (await pool.query(
+    `SELECT id, nombre FROM products WHERE codigo = ANY($1::text[]) OR codigo_alt_1 = ANY($1::text[]) OR codigo_alt_2 = ANY($1::text[])`, [vs])).rows
+    .filter((r: any) => parecido(r.nombre));
+  const pArt = new Set(p.map((r: any) => 'p' + r.id));
+  const elegir = async (k: string) => k.startsWith('p') ? Number(k.slice(1)) : _articuloDesdeTarifa(k.slice(1), null, origen);
+  if (tArt.size === 1) return elegir([...tArt][0]);
+  if (tArt.size > 1) return null;   // dudoso: no se inventa
+  return pArt.size === 1 ? elegir([...pArt][0]) : null;
 }
 
 // Articulo que no esta en Sage: se busca en la TARIFA del laboratorio (CN o referencia).
