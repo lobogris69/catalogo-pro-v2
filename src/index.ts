@@ -1523,6 +1523,9 @@ async function initDB(): Promise<void> {
       -- v357 marcas que venden a PVP con bonificación n+n (SCR): Sage guarda el PVPR en el campo
       --   del PVL. La píldora toma ese número y lo rotula «PVPR».
       ALTER TABLE lamina_recuadro ADD COLUMN IF NOT EXISTS rotulo_pvpr BOOLEAN NOT NULL DEFAULT FALSE;
+      -- v371 la píldora PVPR pinta SIEMPRE su valor_impreso, aunque Sage tenga uno mayor (precio de
+      --   campaña de la lámina: Exdol Cold 8,50 €, lámina 165, decisión de Fernando 9-dic).
+      ALTER TABLE lamina_recuadro ADD COLUMN IF NOT EXISTS manda_impreso BOOLEAN NOT NULL DEFAULT FALSE;
 
       -- ===== F4 precios dinamicos: OFERTAS / CAMPANAS (ventana inicio-fin) =====
       -- La empresa define ofertas EN LA APP (no vienen de Sage). A diferencia del precio
@@ -2121,7 +2124,7 @@ app.get('/api/health', async (_req, res) => {
       // Marca del build: se sube A MANO en cada cambio de BACKEND. Sin esto no hay
       // forma de saber si Railway ya sirve el codigo nuevo (el APP_VERSION del
       // frontend solo delata los cambios de app.js) y se acaba depurando a ciegas.
-      build: 'v370-redondeo-divisor-9dic',
+      build: 'v371-manda-impreso-9dic',
       service: 'CatalogPRO v2',
       db_ms: Date.now() - t0,
       uptime_s: Math.round(process.uptime()),
@@ -10902,6 +10905,7 @@ function _valorPildora(r: any, val: any, pvprSage?: any, pvl?: any): number | nu
   if (!r || r.campo !== 'pvpr' || r.valor_impreso == null || r.valor_impreso === '') return s;
   const v = Number(r.valor_impreso);
   if (!(v > 0)) return s;
+  if (r.manda_impreso) return v;   // v371 decisión expresa: el de la lámina, siempre
   const dv = Number(r.divisor) || 0, L = Number(pvl) || 0;
   const Lu = dv > 1 ? L / dv : L;
   if (Lu > 0 && v <= Lu + 0.005) return s;
@@ -10936,7 +10940,7 @@ async function _cargarEtiquetaLamina(sheetId: number): Promise<{ tam_pildora: nu
       return { tam_pildora: 1.8, pildoras: [], ofertas: [], bloques: [], zonas_baja: [], datos: {}, tablas: [], excluida: true };
     }
     const todos = (await pool.query(
-      `SELECT id, product_id, campo, x, y, ancho, alto, tam_rel, color_fondo, en_forma, divisor, rotulo_pvpr, valor_impreso FROM lamina_recuadro
+      `SELECT id, product_id, campo, x, y, ancho, alto, tam_rel, color_fondo, en_forma, divisor, rotulo_pvpr, valor_impreso, manda_impreso FROM lamina_recuadro
         WHERE sheet_id = $1 AND activo AND campo IN ('pvf','pvpr','oferta') ORDER BY id`, [sheetId])).rows;
     // v352 los recuadros 'oferta' son el hueco de la oferta impresa (píldora granate de VCS).
     const rec = todos.filter((r: any) => r.campo !== 'oferta');

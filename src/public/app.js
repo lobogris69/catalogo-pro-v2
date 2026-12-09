@@ -4,7 +4,7 @@
 // Versión visible de la app. IMPORTANTE: subirla a la vez que CACHE_VERSION en
 // sw.js (app.js y sw.js se cachean juntos en el shell del SW, así que esta
 // constante refleja la versión REALMENTE cargada, no la última del servidor).
-const APP_VERSION = 'v370 · 9 dic 2026';
+const APP_VERSION = 'v371 · 9 dic 2026';
 const API = '';
 
 // ============================================================================
@@ -5197,6 +5197,7 @@ function _valorPildoraEtq(r, val, pvprSage, pvl) {
   if (!r || r.campo !== 'pvpr' || r.valor_impreso == null || r.valor_impreso === '') return s;
   const v = Number(r.valor_impreso);
   if (!(v > 0)) return s;
+  if (r.manda_impreso) return v;   // v371 decisión expresa: el de la lámina, siempre
   const dv = Number(r.divisor) || 0, L = Number(pvl) || 0;
   const Lu = dv > 1 ? L / dv : L;
   if (Lu > 0 && v <= Lu + 0.005) return s;
