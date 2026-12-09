@@ -696,7 +696,7 @@ export function vivificarTabla(datos: DatosTabla, pvlDe: (cn6: string) => { pvl:
         const iMeses = c.findIndex(x => /pago en \d+ meses/i.test(x || ''));
         if (iMeses >= 0) {
           const n = Number((c[iMeses].match(/pago en (\d+) meses/i) || [])[1]) || 0;
-          const iCuota = c.findIndex((x, i) => i !== iMeses && x && _num(x) != null);
+          const iCuota = c.findIndex((x, i) => i !== iMeses && x && _num(x.replace(/\/\s*mes/i, '')) != null);
           if (n > 0 && iCuota >= 0) c[iCuota] = _eurEs(sumaTotal / n, true) + (/\/\s*mes/i.test(c[iCuota]) ? '/mes' : '');
           return { tipo: f.tipo, celdas: c };
         }
