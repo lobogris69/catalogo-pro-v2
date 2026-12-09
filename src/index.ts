@@ -2124,7 +2124,7 @@ app.get('/api/health', async (_req, res) => {
       // Marca del build: se sube A MANO en cada cambio de BACKEND. Sin esto no hay
       // forma de saber si Railway ya sirve el codigo nuevo (el APP_VERSION del
       // frontend solo delata los cambios de app.js) y se acaba depurando a ciegas.
-      build: 'v371-manda-impreso-9dic',
+      build: 'v372-cn-exacto-tablas-9dic',
       service: 'CatalogPRO v2',
       db_ms: Date.now() - t0,
       uptime_s: Math.round(process.uptime()),
@@ -10981,7 +10981,10 @@ async function _pvlSagePorCn(cn6s: string[]): Promise<Record<string, { pvl: numb
     `SELECT codigo, precio_pvf_1, precio_pvf, activo, es_baja FROM products WHERE codigo = ANY($1::text[])`, [claves])).rows;
   const num = (v: any) => (v == null || !Number.isFinite(Number(v)) || Number(v) <= 0) ? null : Number(v);
   for (const c of lista) {
-    const cands = r.filter((p: any) => String(p.codigo).slice(0, 6) === c);
+    // v372 Primero el código EXACTO de 6 cifras: el «C.N. + dígito» puede ser OTRO artículo en Sage
+    // (180175 Nude Arena ≠ 1801753 expositor Magic; lámina 179, salía un PVL de 126,72 €).
+    const exactos = r.filter((p: any) => String(p.codigo) === c);
+    const cands = exactos.length ? exactos : r.filter((p: any) => String(p.codigo).slice(0, 6) === c);
     if (!cands.length) continue;
     // Mejor el activo y no de baja; si no, el que haya.
     const p = cands.find((x: any) => x.activo !== false && !x.es_baja) || cands[0];
