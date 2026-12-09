@@ -5458,6 +5458,7 @@ function pintarEtiquetaNueva() {
     const forma = !!r.en_forma;
     const x = r.x, y = forma ? r.y : r.y - r.alto * 0.12, w = forma ? r.ancho : r.ancho * 1.15, h = forma ? r.alto : r.alto * 1.25;
     const tapaR = () => {
+      if (String(r.color_fondo || '').toLowerCase() === 'none') return;   // v379 hueco vacío: sin tapa
       const t = add('etq-tapa', x, y, w, h, r.color_fondo || '#fff');
       if (forma) {
         const altoPx = img && img.naturalWidth ? anchoPx * img.naturalHeight / img.naturalWidth : anchoPx;
@@ -5480,6 +5481,7 @@ function pintarEtiquetaNueva() {
     // v361 un precio mucho mayor o menor que el resto lleva su propio tamaño (_tamBasePildora).
     const base = forma && Number(r.tam_rel) > 0 ? Number(r.tam_rel) : _tamBasePildora(r, E.tam_pildora);
     s.style.fontSize = px(base * 0.78);
+    if (r.color_pildora) s.style.background = r.color_pildora;   // v379 color propio (PVPR azul bajo el PVL)
     p.appendChild(s);
     pintadas.push({ r, p, s, base });
   });

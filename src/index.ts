@@ -1526,6 +1526,9 @@ async function initDB(): Promise<void> {
       -- v377 precio dentro de una TABLA con la cabecera «P.V.L.» impresa: la píldora lleva solo la
       --   cifra (sin «PVL »), para que quepa en la columna con letra legible (Essity 10/12/14, 9-dic).
       ALTER TABLE lamina_recuadro ADD COLUMN IF NOT EXISTS sin_rotulo BOOLEAN NOT NULL DEFAULT FALSE;
+      -- v379 color propio de la píldora (VCS: PVPR en azul bajo el PVL, 9-dic). color_fondo = 'none':
+      --   píldora sin tapa (va en un hueco vacío, no encima de un precio impreso).
+      ALTER TABLE lamina_recuadro ADD COLUMN IF NOT EXISTS color_pildora VARCHAR(20);
       -- v371 la píldora PVPR pinta SIEMPRE su valor_impreso, aunque Sage tenga uno mayor (precio de
       --   campaña de la lámina: Exdol Cold 8,50 €, lámina 165, decisión de Fernando 9-dic).
       ALTER TABLE lamina_recuadro ADD COLUMN IF NOT EXISTS manda_impreso BOOLEAN NOT NULL DEFAULT FALSE;
@@ -10947,7 +10950,7 @@ async function _cargarEtiquetaLamina(sheetId: number): Promise<{ tam_pildora: nu
       return { tam_pildora: 1.8, pildoras: [], ofertas: [], bloques: [], zonas_baja: [], datos: {}, tablas: [], excluida: true };
     }
     const todos = (await pool.query(
-      `SELECT id, product_id, campo, x, y, ancho, alto, tam_rel, color_fondo, en_forma, divisor, rotulo_pvpr, sin_rotulo, valor_impreso, manda_impreso FROM lamina_recuadro
+      `SELECT id, product_id, campo, x, y, ancho, alto, tam_rel, color_fondo, en_forma, divisor, rotulo_pvpr, sin_rotulo, color_pildora, valor_impreso, manda_impreso FROM lamina_recuadro
         WHERE sheet_id = $1 AND activo AND campo IN ('pvf','pvpr','oferta') ORDER BY id`, [sheetId])).rows;
     // v352 los recuadros 'oferta' son el hueco de la oferta impresa (píldora granate de VCS).
     const rec = todos.filter((r: any) => r.campo !== 'oferta');
@@ -11214,6 +11217,7 @@ function _disenoEtiqueta(E: any, pageW: number, pageH: number): PrimEtq[] {
     const x = Number(r.x), y = forma ? Number(r.y) : Number(r.y) - Number(r.alto) * 0.12;
     const w = forma ? Number(r.ancho) : Number(r.ancho) * 1.15, h = forma ? Number(r.alto) : Number(r.alto) * 1.25;
     const tapaR = () => {
+      if (String(r.color_fondo || '').toLowerCase() === 'none') return;   // v379 hueco vacío: sin tapa
       if (!forma) { tapa(x, y, w, h, r.color_fondo); return; }
       // v356 hueco casi cuadrado = pegatina redonda: la tapa es un círculo.
       const cuad = Math.abs(X(w) - Y(h)) < 0.15 * Math.max(X(w), Y(h));
@@ -11236,7 +11240,7 @@ function _disenoEtiqueta(E: any, pageW: number, pageH: number): PrimEtq[] {
     const pw = _anchoTextoEtq(txt, fs, true) + fs * 0.9, ph = fs * 1.31;
     const px = forma ? X(x) + Math.max(0, (X(w) - pw) / 2) : X(x), py = Y(y) + Y(h) / 2 - ph / 2, o = fs * 0.08;
     PP.push({ t: 'rect', x: px - o, y: py - o, w: pw + 2 * o, h: ph + 2 * o, r: fs * 0.45 + o, fill: '#ffffff' });
-    PP.push({ t: 'rect', x: px, y: py, w: pw, h: ph, r: fs * 0.45, fill: MAG });
+    PP.push({ t: 'rect', x: px, y: py, w: pw, h: ph, r: fs * 0.45, fill: r.color_pildora ? _colorEtq(r.color_pildora) : MAG });
     PP.push({ t: 'text', x: px + fs * 0.45, y: py + ph / 2 + fs * BASE, s: txt, size: fs, bold: true, color: '#ffffff' });
   }
   // v361 Primero TODAS las tapas y después todas las píldoras: antes cada píldora iba justo
