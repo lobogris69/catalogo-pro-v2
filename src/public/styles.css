@@ -2534,6 +2534,7 @@ body.visor-fullscreen-activo .visor-nav-superior,
 body.visor-fullscreen-activo .visor-info-lamina,
 body.visor-fullscreen-activo .visor-anotaciones,
 body.visor-fullscreen-activo .visor-export-bar,
+body.visor-fullscreen-activo .visor-etq-bar,
 body.visor-fullscreen-activo .visor-zoom-hint,
 body.visor-fullscreen-activo .barra-visita-activa,
 body.visor-fullscreen-activo .visor-buscador-fila,
@@ -4354,6 +4355,9 @@ body.con-banner-update .barra-enlace {
   justify-content: center;
   margin: 10px 0 4px;
 }
+/* v365: barra propia del botón «Etiqueta nueva» (solo admin real), visible en todos los modos. */
+.visor-etq-bar { display: flex; gap: 8px; justify-content: center; align-items: center; }
+.visor-etq-bar:has(button) { margin: 6px 0 4px; }
 .visor-zona-oferta {
   position: absolute;
   right: 3px; bottom: calc(100% + 2px); /* justo ENCIMA de la zona, no sobre el precio */

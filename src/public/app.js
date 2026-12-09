@@ -4,7 +4,7 @@
 // Versión visible de la app. IMPORTANTE: subirla a la vez que CACHE_VERSION en
 // sw.js (app.js y sw.js se cachean juntos en el shell del SW, así que esta
 // constante refleja la versión REALMENTE cargada, no la última del servidor).
-const APP_VERSION = 'v363 · 9 dic 2026';
+const APP_VERSION = 'v365 · 9 dic 2026';
 const API = '';
 
 // ============================================================================
@@ -4519,6 +4519,10 @@ function pintarPresentacion(visibles) {
       <div class="visor-export-bar">
         <button class="btn btn-secondary btn-pequeno" onclick="descargarLaminaHoy(${sheet.id})" title="Descarga esta lámina con los precios de hoy y las ofertas ya pintados (para WhatsApp, email...)">📥 Lámina con precios de hoy</button>
         <button class="btn btn-secondary btn-pequeno" onclick="descargarPdfCatalogoHoy(${_visorCatalog ? _visorCatalog.id : 'null'}, this)" title="Genera un PDF de TODO el catálogo con los precios de hoy y las ofertas">📄 PDF del catálogo (hoy)</button>
+      </div>
+      ${/* v365: el botón va en SU barra, no en la de descargas: «Ver como» un comercial en modo
+           sencillo o solo-visor oculta la de descargas y Fernando se quedaba sin él (9-dic). */ ''}
+      <div class="visor-etq-bar">
         ${esAdminReal() ? `<button class="btn btn-pequeno" id="btn-etq-nueva" onclick="alternarEtiquetaNueva()" style="background:${_etqVerNueva ? '#cc007a' : '#fce7f3'};color:${_etqVerNueva ? '#fff' : '#9d174d'}" title="Versión PARALELA: la lámina con la etiqueta nueva (precios de Sage, CN, oferta e IVA). Los comerciales siguen viendo la de siempre hasta que actives el catálogo.">🏷️ Etiqueta nueva: ${_etqVerNueva ? 'SÍ' : 'NO'}</button>
         ${ayuda('Catálogo paralelo: enseña esta lámina con la etiqueta nueva, sacada de Sage, de la tarifa del laboratorio y de la ficha de bonificaciones. Solo la ves tú. Revisa lámina a lámina y marca «Revisada». Cuando esté todo bien, se activa el catálogo y la verán los comerciales.', 'izq')}` : ''}
       </div>
