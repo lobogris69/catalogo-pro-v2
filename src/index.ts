@@ -2121,7 +2121,7 @@ app.get('/api/health', async (_req, res) => {
       // Marca del build: se sube A MANO en cada cambio de BACKEND. Sin esto no hay
       // forma de saber si Railway ya sirve el codigo nuevo (el APP_VERSION del
       // frontend solo delata los cambios de app.js) y se acaba depurando a ciegas.
-      build: 'v369-aviso-pvpr-lamina-9dic',
+      build: 'v370-redondeo-divisor-9dic',
       service: 'CatalogPRO v2',
       db_ms: Date.now() - t0,
       uptime_s: Math.round(process.uptime()),
@@ -10905,6 +10905,9 @@ function _valorPildora(r: any, val: any, pvprSage?: any, pvl?: any): number | nu
   const dv = Number(r.divisor) || 0, L = Number(pvl) || 0;
   const Lu = dv > 1 ? L / dv : L;
   if (Lu > 0 && v <= Lu + 0.005) return s;
+  // v370 Con divisor, el de Sage sale de DIVIDIR (118,70 / 30 = 3,957 → 3,96): un céntimo de
+  // diferencia es redondeo, no una subida. Manda el impreso (lámina 187, 9-dic).
+  if (dv > 1 && s != null && Math.abs(s - v) <= 0.015) return v;
   return s == null ? v : Math.max(s, v);
 }
 function _valorPildoraSage(r: any, val: any, pvprSage?: any, pvl?: any): number | null {
