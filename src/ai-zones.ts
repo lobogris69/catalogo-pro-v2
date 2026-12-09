@@ -456,41 +456,67 @@ export interface PrecioDetectado {
   box: { x: number; y: number; width: number; height: number };
 }
 
+type Caja = { x: number; y: number; width: number; height: number };
+
 /**
- * v381 (9-dic-2026) SEGUNDA PASADA CON ZOOM. Mirando la lamina entera, la IA lee bien el
- * precio pero su caja puede caer un 3 % desviada (prueba v380: VCS «PVP 9,08 €» quedo sobre
- * «750 ml», la linea de encima). Se recorta una ventana alrededor de la caja, se amplia y se
- * pide SOLO la caja de ese numero. Devuelve la caja corregida en % de la lamina, o null.
+ * v381/v382 (9-dic-2026) AFINAR LA CAJA DE UN PRECIO. Mirando la lamina entera, la IA lee bien
+ * el numero pero su caja puede ir desviada hasta un 8 % (VCS pag. 10: el 9,08 esta en y 92 % y
+ * la IA dijo 84,5 %; con un recorte estrecho ni siquiera estaba dentro). Pedirle coordenadas en
+ * un recorte tampoco basta: confunde precios de filas vecinas. Lo que si hace bien es ELEGIR
+ * CASILLA en una cuadricula rotulada (A1, B2…). Dos niveles: ventana amplia (6x14 casillas) y,
+ * alrededor de la casilla elegida, otra cuadricula fina (6x6). El refinado por tinta
+ * (refinarRecuadroPrecio) ajusta despues el borde exacto. Devuelve % de la lamina o null.
  */
-export async function afinarCajaPrecioIA(rutaImagenAbs: string, box: { x: number; y: number; width: number; height: number }, valor: number): Promise<{ x: number; y: number; width: number; height: number } | null> {
+export async function afinarCajaPrecioIA(rutaImagenAbs: string, box: Caja, valor: number): Promise<Caja | null> {
   const client = getClient();
   if (!client) return null;
   try {
     const meta = await sharp(rutaImagenAbs).metadata();
     const W = meta.width || 0, H = meta.height || 0;
     if (!W || !H) return null;
-    const x0 = Math.max(0, box.x - 8), x1 = Math.min(100, box.x + box.width + 8);
-    const y0 = Math.max(0, box.y - 6), y1 = Math.min(100, box.y + box.height + 6);
-    const ext = { left: Math.round(x0 / 100 * W), top: Math.round(y0 / 100 * H), width: Math.round((x1 - x0) / 100 * W), height: Math.round((y1 - y0) / 100 * H) };
-    if (ext.width < 10 || ext.height < 10) return null;
-    const crop = await sharp(rutaImagenAbs).extract(ext).resize({ width: Math.max(ext.width, 900), withoutEnlargement: false }).png().toBuffer();
-    const txt = String(valor.toFixed(2));
-    const resp = await client.chat.completions.create({
-      model: 'gpt-4o', max_tokens: 300, temperature: 0,
-      response_format: { type: 'json_object' },
-      messages: [
-        { role: 'system', content: `Recibes un RECORTE de una lamina de catalogo. Busca el precio impreso ${txt} (puede ir con coma: ${txt.replace('.', ',')}). Devuelve la caja que envuelve SOLO ese numero (con el simbolo de moneda si lo lleva, sin rotulos como "PVP"), en % del ancho y alto de ESTE recorte. JSON: {"encontrado":true,"box":{"x":..,"y":..,"width":..,"height":..}} o {"encontrado":false}. Sin explicaciones.` },
-        { role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,' + crop.toString('base64'), detail: 'high' } }] }
-      ]
-    });
-    const j = JSON.parse(resp.choices?.[0]?.message?.content || '{}');
-    const b = j?.box;
-    if (!j?.encontrado || !b || ![b.x, b.y, b.width, b.height].every((v: any) => Number.isFinite(Number(v)))) return null;
-    const fx = (x1 - x0) / 100, fy = (y1 - y0) / 100;
-    const out = { x: x0 + Number(b.x) * fx, y: y0 + Number(b.y) * fy, width: Number(b.width) * fx, height: Number(b.height) * fy };
-    if (out.width < 0.3 || out.height < 0.2 || out.width > 30 || out.height > 10) return null;
-    return out;
+    const cx = box.x + box.width / 2, cy = box.y + box.height / 2;
+    const v1 = { x0: Math.max(0, cx - 20), x1: Math.min(100, cx + 20), y0: Math.max(0, cy - 14), y1: Math.min(100, cy + 14) };
+    const c1 = await _casillaEnRejilla(client, rutaImagenAbs, W, H, v1, 6, 14, valor);
+    if (!c1) return null;
+    const v2 = { x0: Math.max(0, c1.x - c1.width), x1: Math.min(100, c1.x + 2 * c1.width), y0: Math.max(0, c1.y - c1.height), y1: Math.min(100, c1.y + 2 * c1.height) };
+    const c2 = await _casillaEnRejilla(client, rutaImagenAbs, W, H, v2, 6, 6, valor);
+    const c = c2 || c1;
+    // La casilla con un poco de margen: el numero puede pisar la casilla vecina.
+    return { x: Math.max(0, c.x - c.width * 0.4), y: Math.max(0, c.y - c.height * 0.3), width: c.width * 1.8, height: c.height * 1.6 };
   } catch { return null; }
+}
+
+// Pinta una cuadricula rotulada sobre la ventana v (en % de la lamina) y pregunta en que casilla
+// esta el CENTRO del precio. Devuelve la casilla en % de la lamina, o null si no lo ve.
+async function _casillaEnRejilla(client: any, ruta: string, W: number, H: number, v: { x0: number; x1: number; y0: number; y1: number }, COLS: number, ROWS: number, valor: number): Promise<Caja | null> {
+  const ext = { left: Math.round(v.x0 / 100 * W), top: Math.round(v.y0 / 100 * H), width: Math.round((v.x1 - v.x0) / 100 * W), height: Math.round((v.y1 - v.y0) / 100 * H) };
+  if (ext.width < 12 || ext.height < 12) return null;
+  const ancho = 1000, alto = Math.max(200, Math.round(ext.height * ancho / ext.width));
+  const base = await sharp(ruta).extract(ext).resize(ancho, alto, { fit: 'fill' }).png().toBuffer();
+  const cw = ancho / COLS, ch = alto / ROWS, letras = 'ABCDEFGHIJ';
+  const fs = Math.max(11, Math.min(18, Math.round(ch * 0.35)));
+  let svg = `<svg width="${ancho}" height="${alto}" xmlns="http://www.w3.org/2000/svg">`;
+  for (let c = 1; c < COLS; c++) svg += `<line x1="${c * cw}" y1="0" x2="${c * cw}" y2="${alto}" stroke="#00a0ff" stroke-width="2"/>`;
+  for (let r = 1; r < ROWS; r++) svg += `<line x1="0" y1="${r * ch}" x2="${ancho}" y2="${r * ch}" stroke="#00a0ff" stroke-width="2"/>`;
+  for (let c = 0; c < COLS; c++) for (let r = 0; r < ROWS; r++)
+    svg += `<text x="${c * cw + 3}" y="${r * ch + fs}" font-family="sans-serif" font-size="${fs}" font-weight="bold" fill="#00a0ff">${letras[c]}${r + 1}</text>`;
+  svg += '</svg>';
+  const img = await sharp(base).composite([{ input: Buffer.from(svg) }]).png().toBuffer();
+  const txt = valor.toFixed(2), txtC = txt.replace('.', ',');
+  const r = await client.chat.completions.create({
+    model: 'gpt-4o', max_tokens: 100, temperature: 0,
+    response_format: { type: 'json_object' },
+    messages: [
+      { role: 'system', content: `La imagen lleva una cuadricula azul con casillas rotuladas (columnas A-${letras[COLS - 1]}, filas 1-${ROWS}; el rotulo va en la esquina superior izquierda de cada casilla). Busca el precio impreso ${txtC} (o ${txt}). OJO: puede haber otros precios cerca; tiene que ser exactamente ${txtC}. Di la casilla donde esta el CENTRO de ese numero. JSON: {"casilla":"C7"} o {"casilla":null} si no esta. Sin explicaciones.` },
+      { role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,' + img.toString('base64'), detail: 'high' } }] }
+    ]
+  });
+  const m = String(JSON.parse(r.choices?.[0]?.message?.content || '{}')?.casilla || '').toUpperCase().match(/^([A-J])(\d{1,2})$/);
+  if (!m) return null;
+  const ci = letras.indexOf(m[1]), ri = Number(m[2]) - 1;
+  if (ci < 0 || ci >= COLS || ri < 0 || ri >= ROWS) return null;
+  const fx = (v.x1 - v.x0) / COLS, fy = (v.y1 - v.y0) / ROWS;
+  return { x: v.x0 + ci * fx, y: v.y0 + ri * fy, width: fx, height: fy };
 }
 
 /** Vision: localiza la caja de cada NUMERO de precio en la lamina. */

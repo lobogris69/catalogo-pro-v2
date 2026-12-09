@@ -11854,6 +11854,13 @@ async function detectarPreciosLamina(sheetId: number): Promise<any> {
 
     const detec = await detectarPreciosIA(abs);
     if (detec === null) return { status: 500, error: 'La IA no respondio: ' + (ultimoErrorIA() || '') };
+    // v382 La caja de la lamina entera puede ir muy desviada: se afina cada precio con la
+    // cuadricula (afinarCajaPrecioIA) ANTES de repartirlos por zonas.
+    for (const d of detec) {
+      if (typeof d.valor !== 'number' || !(d.valor > 0)) continue;
+      const a = await afinarCajaPrecioIA(abs, d.box, d.valor);
+      if (a) d.box = a;
+    }
 
     // Separador decimal de la lamina por MAYORIA de lo que leyo la IA (consistencia).
     const nComa = detec.filter(d => d.sep_decimal === ',').length;
@@ -11894,10 +11901,7 @@ async function detectarPreciosLamina(sheetId: number): Promise<any> {
       const clip = { x: z.x - 1, y: z.y - 1, ancho: z.ancho + 2, alto: z.alto + 5 };
       const refs: any[] = [];
       for (const d of dets) {
-        // v381 Segunda pasada con zoom: la caja de la lamina entera puede ir desviada.
-        let bx = d.box;
-        if (typeof d.valor === 'number' && d.valor > 0) { const a = await afinarCajaPrecioIA(abs, d.box, d.valor); if (a) bx = a; }
-        const ref = await refinarRecuadroPrecio(abs, { x: bx.x, y: bx.y, ancho: bx.width, alto: bx.height }, clip);
+        const ref = await refinarRecuadroPrecio(abs, { x: d.box.x, y: d.box.y, ancho: d.box.width, alto: d.box.height }, clip);
         if (ref) refs.push({ ref, valorIA: (typeof d.valor === 'number' ? d.valor : null), tipoIA: d.tipo, cnIA: soloDig(d.codigo_nacional) });
       }
       if (!refs.length) continue;
