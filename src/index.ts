@@ -50,7 +50,7 @@ import {
 } from './mega';
 import { generarTagsIA, resolverRutaImagen } from './ai-tags';
 import { detectarZonasIA, ultimoErrorIA, refinarRecuadroPrecio, detectarPreciosIA } from './ai-zones';
-import { parseExcelTabla, computarTabla, renderTablaExpositor, resumenExcel, detectarViva, vivificarTabla, cn6DeCelda } from './expositor-tablas';
+import { parseExcelTabla, computarTabla, renderTablaExpositor, resumenExcel, detectarViva, vivificarTabla, cn6DeCelda, claveDeCelda } from './expositor-tablas';
 import { registrarWebPublica } from './web-publica';
 import { registrarAreaClientes } from './area-clientes';
 import { registrarPedidoClientes } from './area-clientes-pedido';
@@ -2124,7 +2124,7 @@ app.get('/api/health', async (_req, res) => {
       // Marca del build: se sube A MANO en cada cambio de BACKEND. Sin esto no hay
       // forma de saber si Railway ya sirve el codigo nuevo (el APP_VERSION del
       // frontend solo delata los cambios de app.js) y se acaba depurando a ciegas.
-      build: 'v372-cn-exacto-tablas-9dic',
+      build: 'v373-decade-tabla-viva-9dic',
       service: 'CatalogPRO v2',
       db_ms: Date.now() - t0,
       uptime_s: Math.round(process.uptime()),
@@ -10974,12 +10974,24 @@ async function _cargarEtiquetaLamina(sheetId: number): Promise<{ tam_pildora: nu
 // v350 PVL de Sage de los C.N. de una tabla de expositor (6 cifras, o 7 con su dígito).
 async function _pvlSagePorCn(cn6s: string[]): Promise<Record<string, { pvl: number | null; baja: boolean }>> {
   const out: Record<string, { pvl: number | null; baja: boolean }> = {};
+  const num = (v: any) => (v == null || !Number.isFinite(Number(v)) || Number(v) <= 0) ? null : Number(v);
+  // v373 «#CODIGO»: código de Sage exacto.
+  const directos = Array.from(new Set(cn6s.filter(c => /^#\S+/.test(c))));
+  if (directos.length) {
+    const rd = (await pool.query(
+      `SELECT codigo, precio_pvf_1, precio_pvf, activo, es_baja FROM products WHERE codigo = ANY($1::text[])`, [directos.map(c => c.slice(1))])).rows;
+    for (const c of directos) {
+      const cands = rd.filter((p: any) => String(p.codigo) === c.slice(1));
+      if (!cands.length) continue;
+      const p = cands.find((x: any) => x.activo !== false && !x.es_baja) || cands[0];
+      out[c] = { pvl: num(p.precio_pvf_1) ?? num(p.precio_pvf), baja: !!p.es_baja || p.activo === false };
+    }
+  }
   const lista = Array.from(new Set(cn6s.filter(c => /^\d{6}$/.test(c))));
   if (!lista.length) return out;
   const claves = lista.flatMap(c => [c, cnConControl(c) || c]);
   const r = (await pool.query(
     `SELECT codigo, precio_pvf_1, precio_pvf, activo, es_baja FROM products WHERE codigo = ANY($1::text[])`, [claves])).rows;
-  const num = (v: any) => (v == null || !Number.isFinite(Number(v)) || Number(v) <= 0) ? null : Number(v);
   for (const c of lista) {
     // v372 Primero el código EXACTO de 6 cifras: el «C.N. + dígito» puede ser OTRO artículo en Sage
     // (180175 Nude Arena ≠ 1801753 expositor Magic; lámina 179, salía un PVL de 126,72 €).
@@ -11000,7 +11012,7 @@ async function _vivificarConSage(datos: any): Promise<{ datos: any; avisos: stri
   for (const b of (datos.bloques || [])) {
     const v = b.viva || detectarViva(b);
     if (!v) continue;
-    for (const f of b.filas) if (f.tipo === 'datos') { const c = cn6DeCelda(f.celdas[v.cn]); if (c) cns.push(c); }
+    for (const f of b.filas) if (f.tipo === 'datos') { const c = claveDeCelda(f.celdas[v.cn]); if (c) cns.push(c); }
   }
   const mapa = await _pvlSagePorCn(cns);
   return vivificarTabla(datos, (c) => mapa[c] || null);

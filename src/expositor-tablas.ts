@@ -627,6 +627,13 @@ export function cn6DeCelda(s: string): string | null {
   const d = String(s || '').replace(/\D/g, '');
   return d.length >= 6 ? d.slice(0, 6) : null;
 }
+// v373 Clave de cruce con Sage: «#CODIGO» = código de Sage EXACTO (artículos sin C.N. de 6 cifras:
+// 41168, CORRECG…; lámina 176 Decade); si no, las 6 cifras del C.N.
+export function claveDeCelda(s: string): string | null {
+  const t = String(s || '').trim();
+  if (/^#\S+/.test(t)) return t;
+  return cn6DeCelda(t);
+}
 
 // Número escrito a la española o a la inglesa: «2,60 €», «3,3», «-25%», «1.220,55»,
 // «1,163.75 €» (el Excel de julio). El separador decimal es el ÚLTIMO que aparece.
@@ -666,7 +673,7 @@ export function vivificarTabla(datos: DatosTabla, pvlDe: (cn6: string) => { pvl:
       const c = [...f.celdas];
       if (f.tipo === 'seccion') { sumaTramo = 0; return { tipo: f.tipo, celdas: c }; }
       if (f.tipo === 'datos') {
-        const cn = cn6DeCelda(c[v.cn]);
+        const cn = claveDeCelda(c[v.cn]);
         const uds = _num(c[v.uds]) || 0;
         const dto = Math.abs(_num(c[v.dto]) || 0) / 100;
         let pvl = _num(c[v.pvl]);
@@ -685,6 +692,14 @@ export function vivificarTabla(datos: DatosTabla, pvlDe: (cn6: string) => { pvl:
         return { tipo: f.tipo, celdas: c };
       }
       if (f.tipo === 'total') {
+        // v373 «Pago en N meses»: la cuota = total del bloque / N (lámina 176 Decade).
+        const iMeses = c.findIndex(x => /pago en \d+ meses/i.test(x || ''));
+        if (iMeses >= 0) {
+          const n = Number((c[iMeses].match(/pago en (\d+) meses/i) || [])[1]) || 0;
+          const iCuota = c.findIndex((x, i) => i !== iMeses && x && _num(x) != null);
+          if (n > 0 && iCuota >= 0) c[iCuota] = _eurEs(sumaTotal / n, true) + (/\/\s*mes/i.test(c[iCuota]) ? '/mes' : '');
+          return { tipo: f.tipo, celdas: c };
+        }
         // La cifra va donde estaba la del Excel; «TOTAL» = todo el bloque, si no, el tramo.
         const esGeneral = c.some(x => /total/i.test(x || ''));
         const iNum = c.findIndex((x, i) => x && !/total/i.test(x) && _num(x) != null && i !== v.dto);
