@@ -700,6 +700,14 @@ export function vivificarTabla(datos: DatosTabla, pvlDe: (cn6: string) => { pvl:
           if (n > 0 && iCuota >= 0) c[iCuota] = _eurEs(sumaTotal / n, true) + (/\/\s*mes/i.test(c[iCuota]) ? '/mes' : '');
           return { tipo: f.tipo, celdas: c };
         }
+        // v374 «15% dto.»: el total del bloque con ese descuento (lámina 178, expositor metálico).
+        const iDto = c.findIndex(x => /^\s*\d+([.,]\d+)?\s*%\s*dto/i.test(x || ''));
+        if (iDto >= 0) {
+          const p = (_num((c[iDto].match(/^\s*(\d+(?:[.,]\d+)?)/) || [])[1] || '') || 0) / 100;
+          const iN = c.findIndex((x, i) => i !== iDto && x && _num(x) != null);
+          if (iN >= 0) c[iN] = _eurEs(sumaTotal * (1 - p), /€/.test(c[iN]));
+          return { tipo: f.tipo, celdas: c };
+        }
         // La cifra va donde estaba la del Excel; «TOTAL» = todo el bloque, si no, el tramo.
         const esGeneral = c.some(x => /total/i.test(x || ''));
         const iNum = c.findIndex((x, i) => x && !/total/i.test(x) && _num(x) != null && i !== v.dto);
