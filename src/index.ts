@@ -6451,19 +6451,45 @@ async function retomarColaEtiquetaAuto(): Promise<void> {
   } catch (e) { console.warn('[etiqueta-auto] retomar:', (e as Error).message); }
 }
 
-// v381 C.N. leídos por la IA que cuadran con su dígito de control. Leído con 7 cifras y que
-// no cuadra: variantes con dos cifras vecinas intercambiadas que sí cuadren. Sin 7 cifras: tal cual.
-function _cnsLeidosValidos(cn: string | null): (string | null)[] {
+// v381 La IA lee a veces el C.N. con dos cifras vecinas cambiadas de sitio (prueba 9-dic:
+// 198935.4 por 198395.4; 198839.3 por 198389.3, que TAMBIÉN cuadra con el dígito de control).
+// Si el leído no aparece, se prueban esas variantes (con 7 cifras, solo las que cuadran con su
+// dígito de control) y se acepta UNA sola, y solo si su nombre comparte 2 palabras con lo leído.
+function _cnVariantesVecinas(cn: string | null): string[] {
   const d = String(cn || '').replace(/\D/g, '');
-  if (d.length !== 7) return [d || null];
-  if (cnConControl(d.slice(0, 6)) === d) return [d];
+  if (d.length !== 6 && d.length !== 7) return [];
   const out: string[] = [];
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < d.length - 1; i++) {
     const a = d.split(''); [a[i], a[i + 1]] = [a[i + 1], a[i]];
     const s = a.join('');
-    if (s !== d && cnConControl(s.slice(0, 6)) === s && !out.includes(s)) out.push(s);
+    if (s === d || out.includes(s)) continue;
+    if (s.length === 7 && cnConControl(s.slice(0, 6)) !== s) continue;
+    out.push(s);
   }
-  return out.length ? out : [d];
+  return out;
+}
+async function _buscarPorCnCorregido(cn: string | null, descripcion: string | null, origen: string): Promise<number | null> {
+  const vs = _cnVariantesVecinas(cn);
+  const pd = _palabras(String(descripcion || ''));
+  if (!vs.length || pd.size < 2) return null;
+  const parecido = (nombre: string) => { let n = 0; _palabras(nombre).forEach(w => { if (pd.has(w)) n++; }); return n >= 2; };
+  const hits = new Map<string, () => Promise<number | null>>();
+  for (const v of vs) {
+    const v6 = v.slice(0, 6);
+    const p = await pool.query(
+      `SELECT id, nombre FROM products WHERE codigo = ANY($1::text[]) OR codigo_alt_1 = ANY($1::text[]) OR codigo_alt_2 = ANY($1::text[])`, [[v, v6]]);
+    p.rows.filter((r: any) => parecido(r.nombre)).forEach((r: any) => hits.set('p' + r.id, async () => Number(r.id)));
+    const t = await pool.query(
+      `SELECT l.id, l.nombre FROM tarifa_lab_linea l JOIN tarifa_lab t ON t.id = l.tarifa_id AND t.activa
+        WHERE LEFT(regexp_replace(COALESCE(l.cn,''), '\\D', '', 'g'), 6) = $1`, [v6]);
+    t.rows.filter((r: any) => parecido(r.nombre)).forEach((r: any) => { if (![...hits.keys()].some(k => k.startsWith('p'))) hits.set('t' + v6, () => _articuloDesdeTarifa(v6, null, origen)); });
+  }
+  // Un mismo artículo puede salir por Sage y por la tarifa: manda Sage.
+  const deSage = [...hits.keys()].filter(k => k.startsWith('p'));
+  if (deSage.length === 1) return hits.get(deSage[0])!();
+  if (deSage.length > 1) return null;   // dudoso: no se inventa
+  const deTarifa = [...hits.keys()];
+  return deTarifa.length === 1 ? hits.get(deTarifa[0])!() : null;
 }
 
 // Articulo que no esta en Sage: se busca en la TARIFA del laboratorio (CN o referencia).
@@ -6510,10 +6536,10 @@ async function prepararEtiquetaAuto(sheetId: number): Promise<void> {
     for (const z of zonas) {
       // v381 El C.N. leído puede traer dos cifras cambiadas de sitio (prueba v380: 198935.4 por
       // 198395.4). Si el dígito de control no cuadra, se prueban las variantes que sí cuadran.
-      const cns = _cnsLeidosValidos(z.codigo_nacional);
-      let pid: number | null = null;
-      for (const c of cns) { pid = await buscarProductoDeZona(c, z.codigo_fabricante, null); if (pid) break; }
-      if (!pid) for (const c of cns) { pid = await _articuloDesdeTarifa(c, null, 'Lámina nueva: ' + String(s.rows[0].catalogo || '')); if (pid) break; }
+      const origenProv = 'Lámina nueva: ' + String(s.rows[0].catalogo || '');
+      let pid: number | null = await buscarProductoDeZona(z.codigo_nacional, z.codigo_fabricante, null);
+      if (!pid) pid = await _articuloDesdeTarifa(z.codigo_nacional, null, origenProv);
+      if (!pid) pid = await _buscarPorCnCorregido(z.codigo_nacional, z.descripcion, origenProv);
       if (!pid) pid = await buscarProductoDeZona(null, z.codigo_fabricante, z.descripcion);
       let fam: string | null = null;
       if (!pid && z.descripcion) {
