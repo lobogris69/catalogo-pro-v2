@@ -2121,7 +2121,7 @@ app.get('/api/health', async (_req, res) => {
       // Marca del build: se sube A MANO en cada cambio de BACKEND. Sin esto no hay
       // forma de saber si Railway ya sirve el codigo nuevo (el APP_VERSION del
       // frontend solo delata los cambios de app.js) y se acaba depurando a ciegas.
-      build: 'v360-pegatina-tam-propio-4dic',
+      build: 'v364-aviso-productos-nuevos-9dic',
       service: 'CatalogPRO v2',
       db_ms: Date.now() - t0,
       uptime_s: Math.round(process.uptime()),
@@ -9450,8 +9450,7 @@ app.post('/api/sync/sage/products', async (req: Request, res: Response) => {
   const codigosVistos: string[] = [];
   // REGISTRO DE CAMBIOS (v341): foto de los precios ANTES de pisarlos, para guardar
   // que articulos ha cambiado la oficina en Sage (PVL = precio_pvf_1, PVPR = precio_pvpr_1).
-  const cambiosPrecio: { id: number; pvpOld: number | null; pvpNew: number | null; pvfOld: number | null; pvfNew: number | null }[] = [];
-  const _r2 = (v: any): number | null => (v == null || v === '' || !Number.isFinite(Number(v))) ? null : Math.round(Number(v) * 100) / 100;
+  const cambiosPrecio: { id: number; pvpOld: number | null; pvpNew: number | null; pvfOld: number | null; pvfNew: number | null }[] = [];  const _r2 = (v: any): number | null => (v == null || v === '' || !Number.isFinite(Number(v))) ? null : Math.round(Number(v) * 100) / 100;
   let preciosAntes = new Map<string, any>();
   try {
     const ant = await pool.query(`SELECT codigo, precio_pvf_1, precio_pvpr_1 FROM products WHERE tipo = 'sage'`);
@@ -9609,6 +9608,62 @@ async function avisarCambiosPreciosTelegram(ids: number[], batchId: string | nul
   if (r.rows.length > 12) lineas.push(`… y ${r.rows.length - 12} proveedores más`);
   await enviarTelegramUso(`💶 *Sage ha cambiado precios* de ${ids.length} artículos:\n${lineas.join('\n')}\n\nDetalle en CatalogPRO → Catálogo → Cambios de precio.`);
 }
+
+// v364 (Fernando, 9-dic): «que me avise cada mañana» de los productos NUEVOS que aparecen en
+// Sage. Red de seguridad del protocolo de altas: si la oficina olvida mandar el email, Fernando
+// se entera igual. Señala también los que llegan con datos incompletos (sin PVL, PVPR o EAN).
+// UN resumen al día, a partir de las 8:30 (Madrid), con lo dado de alta desde el anterior. La
+// sincronización de Sage corre cada 45 min, por eso no se avisa en cada una. Si no hay nada, no
+// se manda mensaje (pero se mueve la marca). La marca vive en app_config: sobrevive a reinicios.
+async function avisarProductosNuevosSage(soloProbar = false): Promise<any> {
+  const ahora = new Date();
+  const hoy = ahora.toLocaleDateString('sv-SE', { timeZone: 'Europe/Madrid' });
+  const hm = ahora.toLocaleTimeString('es-ES', { timeZone: 'Europe/Madrid', hour: '2-digit', minute: '2-digit', hour12: false });
+  const cfg = await pool.query(`SELECT clave, valor FROM app_config WHERE clave IN ('aviso_nuevos_sage_dia','aviso_nuevos_sage_desde')`);
+  const val = (k: string) => (cfg.rows.find((x: any) => x.clave === k) || {}).valor;
+  if (!soloProbar && (val('aviso_nuevos_sage_dia') === hoy || hm < '08:30')) return { enviado: false };
+  const desde = val('aviso_nuevos_sage_desde') || new Date(ahora.getTime() - 24 * 3600 * 1000).toISOString();
+  const r = await pool.query(
+    `SELECT p.codigo, p.nombre, p.ean, p.precio_pvf_1 AS pvl, p.precio_pvpr_1 AS pvpr,
+            ${SQL_NOMBRE_PROVEEDOR('p.codigo_proveedor')} AS prov
+       FROM products p
+      WHERE p.tipo = 'sage' AND p.activo AND p.created_at > $1 AND p.created_at <= $2
+      ORDER BY prov NULLS LAST, p.nombre`, [desde, ahora.toISOString()]);
+  const marcar = async () => {
+    if (soloProbar) return;
+    await pool.query(
+      `INSERT INTO app_config (clave, valor) VALUES ('aviso_nuevos_sage_dia', $1), ('aviso_nuevos_sage_desde', $2)
+       ON CONFLICT (clave) DO UPDATE SET valor = EXCLUDED.valor, updated_at = NOW()`, [hoy, ahora.toISOString()]);
+  };
+  if (!r.rows.length) { await marcar(); return { enviado: false, nuevos: 0, desde }; }
+  const limpio = (s: any) => String(s || '').replace(/[*_`\[\]]/g, '');
+  const eur = (v: any) => (v == null || !(Number(v) > 0)) ? null : Number(v).toFixed(2).replace('.', ',') + ' €';
+  const MAX = 25;
+  let incompletos = 0;
+  const lineas = r.rows.map((x: any) => {
+    const falta: string[] = [];
+    if (!eur(x.pvl)) falta.push('PVL');
+    if (!eur(x.pvpr)) falta.push('PVPR');
+    if (!String(x.ean || '').trim()) falta.push('EAN');
+    if (falta.length) incompletos++;
+    return `• ${limpio(x.nombre)} (${limpio(x.codigo)}) · ${limpio(x.prov) || 'sin proveedor'}` +
+      ` · PVL ${eur(x.pvl) || '—'} · PVPR ${eur(x.pvpr) || '—'}` + (falta.length ? ` ⚠️ falta ${falta.join(', ')}` : '');
+  });
+  const cuerpo = lineas.slice(0, MAX).join('\n') + (lineas.length > MAX ? `\n… y ${lineas.length - MAX} más` : '');
+  const mensaje = `🆕 *Productos nuevos en Sage* (${r.rows.length}) desde el último aviso:\n${cuerpo}` +
+    (incompletos ? `\n\n⚠️ ${incompletos} con datos incompletos: pedir a la oficina que los complete.` : '') +
+    `\n\nSi van al catálogo, hay que meterlos en su lámina.`;
+  if (soloProbar) return { enviado: false, nuevos: r.rows.length, desde, mensaje };
+  await enviarTelegramUso(mensaje);
+  await marcar();
+  return { enviado: true, nuevos: r.rows.length, desde, mensaje };
+}
+// A mano: ?probar=1 devuelve el mensaje SIN enviarlo ni mover la marca; sin él, lo envía ya.
+app.post('/api/admin/aviso-productos-nuevos', verifyToken, requireRealAdmin, async (req: AuthRequest, res: Response) => {
+  try { res.json({ success: true, ...(await avisarProductosNuevosSage(String(req.query.probar || '') === '1')) }); }
+  catch (e) { res.status(500).json({ success: false, error: (e as Error).message }); }
+});
+setInterval(() => { avisarProductosNuevosSage().catch((e) => console.warn('[aviso nuevos Sage]', e.message)); }, 15 * 60 * 1000).unref();
 
 // Resumen por proveedor: los que han cambiado en el periodo y los del catalogo vigente que no.
 app.get('/api/admin/cambios-precios', verifyToken, requireRealAdmin, async (req: AuthRequest, res: Response) => {
