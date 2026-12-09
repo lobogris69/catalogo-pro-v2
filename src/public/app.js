@@ -4,7 +4,7 @@
 // Versión visible de la app. IMPORTANTE: subirla a la vez que CACHE_VERSION en
 // sw.js (app.js y sw.js se cachean juntos en el shell del SW, así que esta
 // constante refleja la versión REALMENTE cargada, no la última del servidor).
-const APP_VERSION = 'v379 · 9 dic 2026';
+const APP_VERSION = 'v380 · 9 dic 2026';
 const API = '';
 
 // ============================================================================
@@ -5544,14 +5544,63 @@ function pintarEtiquetaNueva() {
     // Avisos de las tablas vivas (artículo que no está en Sage o de baja) en la misma lista.
     tablas.forEach(t => { if (t.avisos && t.avisos.length) filas.push({ id: 't' + t.id, d: { nombre: '📋 ' + t.nombre, avisos: t.avisos } }); });
     const rev = E.revisada_at;
+    // v380 Lámina nueva preparada sola: estado, dudas y aprobación (los comerciales no la ven hasta aprobarla).
+    const A = E.auto;
+    const autoHtml = A ? `<div style="margin:6px 0;padding:6px 8px;border-radius:6px;background:${rev ? '#f0fdf4' : '#fff7ed'};border:1px solid ${rev ? '#86efac' : '#fdba74'}">
+        🤖 <b>Preparada automáticamente</b> (${escape(new Date(A.at).toLocaleString('es-ES'))})
+        · ${A.estado === 'lista' ? 'lista' : A.estado === 'error' ? '<b style="color:#b91c1c">con error</b>' : 'preparándose… (vuelve a abrirla en un minuto)'}
+        · ${rev ? 'aprobada: la ven los comerciales' : '<b>los comerciales no la ven hasta que la apruebes</b>'}
+        ${(A.dudas || []).length ? `<div style="margin-top:4px"><b>Dudas:</b><ul style="margin:2px 0 0 18px">${A.dudas.map(d => '<li>' + escape(d) + '</li>').join('')}</ul></div>` : ''}
+        <button class="btn btn-pequeno" style="margin-top:4px" onclick="rehacerEtiquetaAuto(${_etqSheetId})">🔁 Preparar de nuevo</button>
+      </div>` : '';
     panel.innerHTML = `<div class="etq-avisos">
         <b>🏷️ Etiqueta nueva</b> · catálogo en <b>${E.estado === 'activa' ? 'ACTIVO (la ven todos)' : 'prueba (solo tú)'}</b>
         · ${(E.pildoras || []).length} precio(s), ${(E.bloques || []).length} bloque(s)${tablas.length ? ', ' + tablas.length + ' tabla(s) de lote al día' : ''}
-        <button class="btn btn-pequeno" style="margin-left:8px;background:${rev ? '#dcfce7' : '#fff'}" onclick="marcarEtiquetaRevisada(${_etqSheetId}, ${rev ? 'false' : 'true'})">${rev ? '✅ Revisada (quitar)' : '☑️ Marcar revisada'}</button>
+        <button class="btn btn-pequeno" style="margin-left:8px;background:${rev ? '#dcfce7' : '#fff'}" onclick="marcarEtiquetaRevisada(${_etqSheetId}, ${rev ? 'false' : 'true'})">${rev ? '✅ Revisada (quitar)' : (A ? '✅ Aprobar' : '☑️ Marcar revisada')}</button>
+        <button class="btn btn-pequeno" style="margin-left:4px" onclick="verEtiquetasPorRevisar()">📋 Nuevas por revisar</button>
+        ${autoHtml}
         ${filas.length ? `<ul>${filas.map(x => `<li><b>${escape(x.d.nombre || ('#' + x.id))}</b>: ${x.d.avisos.map(escape).join(' · ')}</li>`).join('')}</ul>`
           : '<div class="etq-ok">Sin avisos: todos los datos cuadran.</div>'}
       </div>`;
   }
+}
+
+// v380 Rehacer la etiqueta automática (borra lo de la IA; lo hecho a mano se queda).
+async function rehacerEtiquetaAuto(sheetId) {
+  if (!confirm('¿Preparar de nuevo esta lámina? Se repiten zonas y precios con la IA (lo que hayas puesto a mano se queda).')) return;
+  try {
+    await api('/api/sheets/' + sheetId + '/etiqueta-auto', { method: 'POST', body: {} });
+    alert('En marcha. Tarda uno o dos minutos: vuelve a abrir la lámina después.');
+  } catch (e) { alert('No se pudo: ' + e.message); }
+}
+
+// v380 Lista de láminas nuevas preparadas solas que esperan tu aprobación.
+async function verEtiquetasPorRevisar() {
+  let r;
+  try { r = await api('/api/etiqueta-auto/por-revisar'); } catch (e) { alert('No se pudo cargar: ' + e.message); return; }
+  const L = r.laminas || [];
+  const modal = document.createElement('div');
+  modal.className = 'modal-bg';
+  modal.innerHTML = `
+    <div class="modal-card modal-card-ancho" style="max-height:90vh;overflow-y:auto">
+      <div class="modal-header">
+        <h3>📋 Láminas nuevas por revisar (${L.length})</h3>
+        <button class="modal-cerrar" onclick="this.closest('.modal-bg').remove()">×</button>
+      </div>
+      ${L.length ? L.map(x => `<div style="padding:8px 0;border-bottom:1px solid #eee">
+          <a href="#" onclick="event.preventDefault();this.closest('.modal-bg').remove();abrirLaminaEtqAuto(${x.catalog_id}, ${x.id})"><b>${escape(x.catalogo)}</b> · lámina ${x.orden}${x.titulo ? ' · ' + escape(x.titulo) : ''}</a>
+          · ${x.etiqueta_auto_estado === 'lista' ? 'lista' : x.etiqueta_auto_estado === 'error' ? '<b style="color:#b91c1c">error</b>' : 'preparándose'}
+          ${(x.dudas || []).length ? `<div style="font-size:13px;color:#9a3412">${x.dudas.length} duda(s): ${x.dudas.slice(0, 3).map(escape).join(' · ')}${x.dudas.length > 3 ? '…' : ''}</div>` : ''}
+        </div>`).join('') : '<p>No hay ninguna: todas las láminas nuevas están aprobadas.</p>'}
+    </div>`;
+  document.body.appendChild(modal);
+}
+function abrirLaminaEtqAuto(catalogId, sheetId) {
+  appState.vista = 'catalogos';
+  appState.catalogoActual = catalogId;
+  _indiceDeseadoVisor = 0;
+  _hojasDeseadasVisor = [sheetId];
+  renderVisorComercial(catalogId);
 }
 
 async function marcarEtiquetaRevisada(sheetId, si) {

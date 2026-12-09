@@ -1763,6 +1763,12 @@ async function initDB(): Promise<void> {
       ALTER TABLE catalogs ADD COLUMN IF NOT EXISTS etiqueta_nueva VARCHAR(12) DEFAULT 'no';
       ALTER TABLE sheets ADD COLUMN IF NOT EXISTS etiqueta_revisada_at TIMESTAMP;
       ALTER TABLE sheets ADD COLUMN IF NOT EXISTS etiqueta_revisada_por VARCHAR(100);
+      -- v380 (9-dic-2026): ETIQUETA AUTOMATICA de las laminas NUEVAS del maestro. Al subirla
+      -- se preparan solas zonas, precios y rotulos; el comercial no la ve hasta que el admin
+      -- la marca revisada. estado: pendiente | preparando | lista | error. nota = dudas (JSON).
+      ALTER TABLE sheets ADD COLUMN IF NOT EXISTS etiqueta_auto_at TIMESTAMP;
+      ALTER TABLE sheets ADD COLUMN IF NOT EXISTS etiqueta_auto_estado VARCHAR(20);
+      ALTER TABLE sheets ADD COLUMN IF NOT EXISTS etiqueta_auto_nota TEXT;
       -- Laboratorios que solo marcan PVL (Essity): la etiqueta no lleva PVPR.
       ALTER TABLE proveedor_alias ADD COLUMN IF NOT EXISTS solo_pvl BOOLEAN DEFAULT FALSE;
       -- BLOQUE de etiqueta (formato completo: CN, PVL, PVPR, oferta, IVA) para laminas en
@@ -3911,6 +3917,7 @@ app.post('/api/catalogs/:id/sheets', verifyToken, requireAdmin, upload.single('i
     await repartirLaminaNueva(r.rows[0].id);
     // Generar tags con IA en background (no bloquea la respuesta)
     if (!tags) generarTagsBackground(r.rows[0].id, req.file.path, r.rows[0].titulo);
+    void encolarEtiquetaAuto(r.rows[0].id);   // v380 etiqueta automatica (segundo plano)
     res.status(201).json({ success: true, sheet: r.rows[0] });
   } catch (e) {
     res.status(400).json({ success: false, error: (e as Error).message });
@@ -4038,6 +4045,7 @@ app.post('/api/catalogs/:id/sheets/bulk', verifyToken, requireAdmin,
         await repartirLaminaNueva(r.rows[0].id);
         // Generar tags con IA en background (no bloquea la respuesta)
         generarTagsBackground(r.rows[0].id, f.path, r.rows[0].titulo);
+        void encolarEtiquetaAuto(r.rows[0].id);   // v380
         ordenSiguiente++;
       } catch (e: any) {
         errores.push({ archivo: f.originalname, error: e.message });
@@ -5404,6 +5412,9 @@ app.put('/api/sheets/:id/image', verifyToken, requireAdmin, upload.single('image
     if (!String(metaR.rows[0]?.tags || '').trim()) {
       generarTagsBackground(id, req.file.path, r.rows[0].titulo);
     }
+    // v380 Imagen nueva sin etiqueta hecha (hoja en blanco que recibe su lamina): se prepara sola.
+    // Si ya tenia pastillas no se toca (encolar lo comprueba): el admin decide si la rehace.
+    void encolarEtiquetaAuto(id);
     res.json({ success: true, sheet: r.rows[0] });
   } catch (e) {
     res.status(400).json({ success: false, error: (e as Error).message });
@@ -6254,60 +6265,7 @@ app.post('/api/admin/backfill-detect-zones', verifyToken, requireRealAdmin, asyn
       [limit]
     );
 
-    // Helper: match Sage por CN con variantes (mismo que detect-zones-ia) + fallback por nombre
-    const buscarProducto = async (cn: string | null, fab: string | null, descripcion: string | null): Promise<number | null> => {
-      const variantes = new Set<string>();
-      if (cn) {
-        const d = cn.replace(/\D/g, '');
-        if (d.length >= 4) {
-          variantes.add(d);
-          if (d.length === 7) variantes.add(d.substring(0, 6));
-          if (d.length === 6) variantes.add(d + '0');
-          variantes.add(d.replace(/^0+/, ''));
-          variantes.add(d.padStart(6, '0'));
-          variantes.add(d.padStart(7, '0'));
-        }
-      }
-      if (fab) {
-        variantes.add(String(fab).replace(/\s/g, ''));
-        variantes.add(String(fab).replace(/[.\s\-\/]/g, '')); // Beter: "14.302" -> "14302"
-      }
-      const arr = Array.from(variantes).filter(v => v.length >= 3);
-      if (arr.length > 0) {
-        const r = await pool.query(
-          `SELECT id FROM products
-           WHERE codigo = ANY($1::text[]) OR codigo_alt_1 = ANY($1::text[]) OR codigo_alt_2 = ANY($1::text[])
-           LIMIT 1`,
-          [arr]
-        );
-        if (r.rows.length > 0) return r.rows[0].id;
-      }
-      // Ref dentro del NOMBRE (Beter imprime "REF. 40051" pero el codigo Sage es otro).
-      // Solo si el match es inequivoco (una sola coincidencia).
-      const fabNorm = fab ? String(fab).replace(/[.\s\-\/]/g, '') : '';
-      if (fabNorm.length >= 4) {
-        const rn = await pool.query(
-          `SELECT id FROM products WHERE nombre ILIKE '%' || $1 || '%' ORDER BY activo DESC LIMIT 2`,
-          [fabNorm]
-        );
-        if (rn.rows.length === 1) return rn.rows[0].id;
-      }
-      if (cn) {
-        const d = cn.replace(/\D/g, '');
-        if (d.length >= 5) {
-          const prefijo = d.substring(0, 6);
-          const like = await pool.query(
-            `SELECT id FROM products WHERE codigo LIKE $1 || '%' OR codigo_alt_1 LIKE $1 || '%' LIMIT 1`,
-            [prefijo]
-          );
-          if (like.rows.length > 0) return like.rows[0].id;
-        }
-      }
-      // Fallback por NOMBRE/modelo (gafas y accesorios sin CN impreso)
-      const porNombre = await matchProductoPorNombre(descripcion);
-      if (porNombre) return porNombre.producto.id;
-      return null;
-    };
+    const buscarProducto = buscarProductoDeZona;
 
     let procesadas = 0, zonas_creadas = 0, con_match = 0, errores = 0;
     const fallos: any[] = [];
@@ -6365,6 +6323,306 @@ app.post('/api/admin/backfill-detect-zones', verifyToken, requireRealAdmin, asyn
     res.status(500).json({ success: false, error: e.message });
   }
 });
+
+// Match Sage por CN con variantes (mismo que detect-zones-ia) + fallback por nombre.
+// v380: compartido por el backfill y por la etiqueta automatica de laminas nuevas.
+async function buscarProductoDeZona(cn: string | null, fab: string | null, descripcion: string | null): Promise<number | null> {
+  {
+    {
+      const variantes = new Set<string>();
+      if (cn) {
+        const d = cn.replace(/\D/g, '');
+        if (d.length >= 4) {
+          variantes.add(d);
+          if (d.length === 7) variantes.add(d.substring(0, 6));
+          if (d.length === 6) variantes.add(d + '0');
+          variantes.add(d.replace(/^0+/, ''));
+          variantes.add(d.padStart(6, '0'));
+          variantes.add(d.padStart(7, '0'));
+        }
+      }
+      if (fab) {
+        variantes.add(String(fab).replace(/\s/g, ''));
+        variantes.add(String(fab).replace(/[.\s\-\/]/g, '')); // Beter: "14.302" -> "14302"
+      }
+      const arr = Array.from(variantes).filter(v => v.length >= 3);
+      if (arr.length > 0) {
+        const r = await pool.query(
+          `SELECT id FROM products
+           WHERE codigo = ANY($1::text[]) OR codigo_alt_1 = ANY($1::text[]) OR codigo_alt_2 = ANY($1::text[])
+           LIMIT 1`,
+          [arr]
+        );
+        if (r.rows.length > 0) return r.rows[0].id;
+      }
+      // Ref dentro del NOMBRE (Beter imprime "REF. 40051" pero el codigo Sage es otro).
+      // Solo si el match es inequivoco (una sola coincidencia).
+      const fabNorm = fab ? String(fab).replace(/[.\s\-\/]/g, '') : '';
+      if (fabNorm.length >= 4) {
+        const rn = await pool.query(
+          `SELECT id FROM products WHERE nombre ILIKE '%' || $1 || '%' ORDER BY activo DESC LIMIT 2`,
+          [fabNorm]
+        );
+        if (rn.rows.length === 1) return rn.rows[0].id;
+      }
+      if (cn) {
+        const d = cn.replace(/\D/g, '');
+        if (d.length >= 5) {
+          const prefijo = d.substring(0, 6);
+          const like = await pool.query(
+            `SELECT id FROM products WHERE codigo LIKE $1 || '%' OR codigo_alt_1 LIKE $1 || '%' LIMIT 1`,
+            [prefijo]
+          );
+          if (like.rows.length > 0) return like.rows[0].id;
+        }
+      }
+      // Fallback por NOMBRE/modelo (gafas y accesorios sin CN impreso)
+      const porNombre = await matchProductoPorNombre(descripcion);
+      if (porNombre) return porNombre.producto.id;
+      return null;
+    }
+  }
+}
+
+// ============================================================================
+// v380 (Fernando, 9-dic-2026) ETIQUETA AUTOMATICA DE LAS LAMINAS NUEVAS DEL MAESTRO
+// «Al subir la lámina nueva, la app la va a detectar y va a poner todo». Al entrar una
+// lamina en un catalogo maestro con la etiqueta nueva en 'prueba' o 'activa', se encola:
+//   1) zonas de articulo con IA (si no tiene). Articulo que no esta en Sage pero si en la
+//      tarifa del laboratorio (el Excel) -> articulo PROVISIONAL (PEND-n) con esos precios;
+//   2) precios con IA (lo mismo que el boton «Detectar precios»);
+//   3) rotulos segun la oferta: N+N (1+1, 3+3…) -> solo la pastilla PVPR; oferta normal ->
+//      PVL y, debajo, el PVPR en AZUL (si la tarifa o Sage lo tienen);
+//   4) dudas apuntadas (zona sin articulo, articulo sin precio, sin hueco…).
+// El comercial NO ve la etiqueta de esa lamina hasta que el admin la marca revisada.
+// La cola vive en la BD (estado 'pendiente'): si el servidor se reinicia, se retoma.
+// ============================================================================
+const AZUL_PVPR = '#1d4f91';
+const _colaEtqAuto: number[] = [];
+let _colaEtqAutoActiva = false;
+
+async function _laminaPideEtiquetaAuto(sheetId: number): Promise<boolean> {
+  const r = await pool.query(
+    `SELECT s.imagen_path, c.tipo, c.especial, COALESCE(c.etiqueta_nueva,'no') AS estado
+       FROM sheets s JOIN catalogs c ON c.id = s.catalog_id WHERE s.id = $1`, [sheetId]);
+  const a = r.rows[0];
+  if (!a || !a.imagen_path || String(a.imagen_path).startsWith('/uploads/blank-')) return false;
+  return a.tipo !== 'express' && !a.especial && (a.estado === 'prueba' || a.estado === 'activa');
+}
+
+// Encola una lamina. forzar = rehacer aunque ya tenga recuadros (boton «Preparar de nuevo»).
+async function encolarEtiquetaAuto(sheetId: number, forzar = false): Promise<boolean> {
+  try {
+    if (!(await _laminaPideEtiquetaAuto(sheetId))) return false;
+    if (!forzar) {
+      const ya = await pool.query(`SELECT 1 FROM lamina_recuadro WHERE sheet_id = $1 AND activo LIMIT 1`, [sheetId]);
+      if (ya.rows.length) return false;   // ya tiene etiqueta hecha a mano: no se pisa
+    }
+    await pool.query(
+      `UPDATE sheets SET etiqueta_auto_estado = 'pendiente', etiqueta_auto_at = NOW(), etiqueta_auto_nota = NULL,
+              etiqueta_revisada_at = NULL, etiqueta_revisada_por = NULL WHERE id = $1`, [sheetId]);
+    if (!_colaEtqAuto.includes(sheetId)) _colaEtqAuto.push(sheetId);
+    if (!_colaEtqAutoActiva) void _procesarColaEtqAuto();
+    return true;
+  } catch (e) { console.warn('[etiqueta-auto] encolar ' + sheetId + ':', (e as Error).message); return false; }
+}
+
+async function _procesarColaEtqAuto(): Promise<void> {
+  _colaEtqAutoActiva = true;
+  try {
+    while (_colaEtqAuto.length) {
+      const id = _colaEtqAuto.shift()!;
+      try { await prepararEtiquetaAuto(id); }
+      catch (e) {
+        console.warn('[etiqueta-auto] lamina ' + id + ':', (e as Error).message);
+        await pool.query(`UPDATE sheets SET etiqueta_auto_estado = 'error', etiqueta_auto_nota = $2 WHERE id = $1`,
+          [id, JSON.stringify(['Error: ' + (e as Error).message])]).catch(() => {});
+      }
+    }
+  } finally { _colaEtqAutoActiva = false; }
+}
+
+// Al arrancar: retomar lo que se quedo a medias por un reinicio.
+async function retomarColaEtiquetaAuto(): Promise<void> {
+  try {
+    const r = await pool.query(`SELECT id FROM sheets WHERE etiqueta_auto_estado IN ('pendiente','preparando') ORDER BY id`);
+    r.rows.forEach((x: any) => { if (!_colaEtqAuto.includes(x.id)) _colaEtqAuto.push(x.id); });
+    if (_colaEtqAuto.length && !_colaEtqAutoActiva) void _procesarColaEtqAuto();
+  } catch (e) { console.warn('[etiqueta-auto] retomar:', (e as Error).message); }
+}
+
+// Articulo que no esta en Sage: se busca en la TARIFA del laboratorio (CN o referencia).
+// Si la linea ya tiene articulo, ese; si no, se crea el PROVISIONAL con sus precios.
+async function _articuloDesdeTarifa(cn: string | null, fab: string | null, origen: string): Promise<number | null> {
+  const d = String(cn || '').replace(/\D/g, '');
+  const ref = String(fab || '').replace(/[.\s\-\/]/g, '');
+  if (d.length < 6 && ref.length < 3) return null;
+  const r = await pool.query(
+    `SELECT l.*, t.codigo_proveedor, t.nombre AS tarifa
+       FROM tarifa_lab_linea l JOIN tarifa_lab t ON t.id = l.tarifa_id AND t.activa
+      WHERE ($1 <> '' AND LEFT(regexp_replace(COALESCE(l.cn,''), '\\D', '', 'g'), 6) = LEFT($1, 6))
+         OR ($2 <> '' AND regexp_replace(COALESCE(l.ref_lab,''), '[.\\s\\-/]', '', 'g') = $2)
+      ORDER BY t.cargada_at DESC, l.id LIMIT 2`, [d.length >= 6 ? d : '', ref.length >= 3 ? ref : '']);
+  if (r.rows.length !== 1) return null;   // ninguna o dudosa: no se inventa
+  const l = r.rows[0];
+  if (l.product_id) return Number(l.product_id);
+  if (!(Number(l.pvl) > 0)) return null;
+  const seq = await pool.query(`SELECT COALESCE(MAX(SUBSTRING(codigo FROM 6)::int), 0) + 1 AS n FROM products WHERE codigo ~ '^PEND-[0-9]+$'`);
+  const ins = await pool.query(
+    `INSERT INTO products (codigo, nombre, ean, precio_pvp, precio_pvf, tipo, notas_admin, pendiente_alta, pendiente_desde, pendiente_solicitante, codigo_proveedor)
+     VALUES ($1,$2,$3,$4,$5,'comercial',$6,TRUE,NOW(),$7,$8) RETURNING id`,
+    ['PEND-' + seq.rows[0].n, String(l.nombre || 'Artículo de tarifa').toUpperCase().substring(0, 200), l.ean || null,
+     l.pvpr, l.pvl, `Provisional automático: no está en Sage. Precios de la tarifa «${l.tarifa}» (CN ${l.cn || 'en trámite'}, ref ${l.ref_lab || '-'})`,
+     origen.substring(0, 100), l.codigo_proveedor || null]);
+  await pool.query(`UPDATE tarifa_lab_linea SET product_id = $2, cruce = 'provis' WHERE id = $1`, [l.id, ins.rows[0].id]);
+  return Number(ins.rows[0].id);
+}
+
+async function prepararEtiquetaAuto(sheetId: number): Promise<void> {
+  const dudas: string[] = [];
+  const s = await pool.query(`SELECT s.id, s.titulo, s.imagen_path, c.name AS catalogo FROM sheets s JOIN catalogs c ON c.id = s.catalog_id WHERE s.id = $1`, [sheetId]);
+  if (!s.rows.length) return;
+  const abs = resolverRutaImagen(s.rows[0].imagen_path, UPLOADS_DIR);
+  if (!abs || !fs.existsSync(abs)) throw new Error('la imagen no está en disco');
+  await pool.query(`UPDATE sheets SET etiqueta_auto_estado = 'preparando' WHERE id = $1`, [sheetId]);
+
+  // 1) ZONAS. Si ya tiene (el admin las hizo o vienen de antes) se respetan.
+  const zYa = await pool.query(`SELECT COUNT(*)::int n FROM sheet_zones WHERE sheet_id = $1`, [sheetId]);
+  if (!zYa.rows[0].n) {
+    const zonas = await detectarZonasIA(abs);
+    if (zonas === null) throw new Error('la IA no respondió al buscar los artículos: ' + (ultimoErrorIA() || ''));
+    let orden = 0;
+    for (const z of zonas) {
+      let pid = await buscarProductoDeZona(z.codigo_nacional, z.codigo_fabricante, z.descripcion);
+      let fam: string | null = null;
+      if (!pid && z.descripcion) {
+        const f = await resolverFamilia(z.descripcion);
+        if (f && f.variantes.length > 1) fam = z.descripcion;
+      }
+      if (!pid && !fam) pid = await _articuloDesdeTarifa(z.codigo_nacional, z.codigo_fabricante, 'Lámina nueva: ' + String(s.rows[0].catalogo || ''));
+      const etiqueta = z.descripcion || z.codigo_fabricante || z.codigo_nacional || null;
+      if (!pid && !fam) dudas.push(`Artículo sin identificar: «${String(etiqueta || 'sin nombre').substring(0, 60)}»${z.codigo_nacional ? ' (CN ' + z.codigo_nacional + ')' : ''}`);
+      await pool.query(
+        `INSERT INTO sheet_zones (sheet_id, product_id, x, y, ancho, alto, etiqueta, orden, familia_ref)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`, [sheetId, pid, z.x, z.y, z.width, z.height, etiqueta, orden++, fam]);
+    }
+    await pool.query('UPDATE sheets SET zones_ia_at = NOW() WHERE id = $1', [sheetId]);
+  }
+
+  // 2) PRECIOS con IA (borra solo los recuadros 'ia' anteriores).
+  const pr = await detectarPreciosLamina(sheetId);
+  if (pr.error) throw new Error(pr.error);
+  if (pr.con_revisar) dudas.push(`${pr.con_revisar} precio(s) con poca seguridad de la IA: comprobar que cada pastilla está en su artículo`);
+
+  // 3) ROTULOS por oferta + PVPR azul.
+  await _aplicarRotulosAuto(sheetId, abs, dudas);
+
+  // 4) Articulos de la lamina que se han quedado sin pastilla.
+  const sin = await pool.query(
+    `SELECT DISTINCT p.nombre FROM sheet_zones z JOIN products p ON p.id = z.product_id
+      WHERE z.sheet_id = $1 AND NOT EXISTS (SELECT 1 FROM lamina_recuadro r WHERE r.sheet_id = z.sheet_id AND r.product_id = z.product_id AND r.activo)`, [sheetId]);
+  sin.rows.forEach((x: any) => dudas.push(`Sin pastilla de precio: ${x.nombre}`));
+
+  await pool.query(`UPDATE sheets SET etiqueta_auto_estado = 'lista', etiqueta_auto_nota = $2 WHERE id = $1`,
+    [sheetId, dudas.length ? JSON.stringify(dudas.slice(0, 40)) : null]);
+  console.log(`[etiqueta-auto] lámina ${sheetId} lista: ${pr.creados} precio(s), ${dudas.length} duda(s)`);
+}
+
+// Rotulo segun la oferta (ver memoria catalogpro-vcs-repaso-9dic): N+N -> solo PVPR; normal ->
+// PVL arriba y PVPR azul debajo. Solo toca recuadros de origen 'ia' (lo manual no se pisa).
+async function _aplicarRotulosAuto(sheetId: number, abs: string, dudas: string[]): Promise<void> {
+  const todos = (await pool.query(
+    `SELECT id, zone_id, product_id, campo, origen, x::float x, y::float y, ancho::float ancho, alto::float alto, tam_rel, divisor, valor_impreso
+       FROM lamina_recuadro WHERE sheet_id = $1 AND activo ORDER BY y, x`, [sheetId])).rows;
+  const ia = todos.filter((r: any) => r.origen === 'ia' && (r.campo === 'pvf' || r.campo === 'pvpr') && r.product_id);
+  if (!ia.length) return;
+  const D = await datosEtiquetaNueva(Array.from(new Set(ia.map((r: any) => Number(r.product_id)))));
+  const esNN = (t: any) => { const m = String(t || '').match(/(\d+)\s*\+\s*(\d+)/); return !!(m && m[1] === m[2]); };
+  const porArt = new Map<string, any[]>();
+  for (const r of ia) { const k = r.zone_id + ':' + r.product_id; if (!porArt.has(k)) porArt.set(k, []); porArt.get(k)!.push(r); }
+
+  let im: { data: Buffer; W: number; H: number } | null = null;
+  const imagen = async () => {
+    if (!im) { const o = await sharp(abs).greyscale().raw().toBuffer({ resolveWithObject: true }); im = { data: o.data, W: o.info.width, H: o.info.height }; }
+    return im;
+  };
+  const vacia = (m: any, x: number, y: number, w: number, h: number) => {
+    const x0 = Math.round(x / 100 * m.W), y0 = Math.round(y / 100 * m.H), x1 = Math.round((x + w) / 100 * m.W), y1 = Math.round((y + h) / 100 * m.H);
+    if (x0 < 0 || y0 < 0 || x1 > m.W || y1 > m.H || x1 <= x0 || y1 <= y0) return false;
+    const v: number[] = []; for (let j = y0; j < y1; j++) for (let i = x0; i < x1; i++) v.push(m.data[j * m.W + i]);
+    const med = v.slice().sort((a, b) => a - b)[v.length >> 1];
+    return v.filter(p => Math.abs(p - med) > 35).length / v.length < 0.01;
+  };
+  const ocupado: { x0: number; y0: number; x1: number; y1: number }[] = todos.map((r: any) =>
+    ({ x0: r.x - 0.1, y0: r.y + r.alto * 0.02, x1: r.x + r.ancho * 1.2 + 0.1, y1: r.y + r.alto * 0.98 }));
+  const choca = (q: any) => ocupado.some(o => !(q.x1 < o.x0 || q.x0 > o.x1 || q.y1 < o.y0 || q.y0 > o.y1));
+
+  for (const grupo of porArt.values()) {
+    grupo.sort((a, b) => a.y - b.y || a.x - b.x);
+    const d = D[Number(grupo[0].product_id)] || {};
+    const nombre = d.nombre || ('artículo ' + grupo[0].product_id);
+    if (d.n_mas_n || esNN(d.oferta)) {
+      // N+N: una sola pastilla, PVPR.
+      await pool.query(`UPDATE lamina_recuadro SET campo = 'pvpr', updated_at = NOW() WHERE id = $1`, [grupo[0].id]);
+      for (const r of grupo.slice(1))
+        await pool.query(`UPDATE lamina_recuadro SET activo = FALSE, nota = 'Auto: oferta N+N, solo PVPR', updated_at = NOW() WHERE id = $1`, [r.id]);
+      continue;
+    }
+    // Oferta normal: PVL arriba.
+    await pool.query(`UPDATE lamina_recuadro SET campo = 'pvf', updated_at = NOW() WHERE id = $1`, [grupo[0].id]);
+    if (grupo.length > 1) {
+      // El PVPR ya venia impreso: su pastilla lo tapa y sale en azul.
+      await pool.query(`UPDATE lamina_recuadro SET campo = 'pvpr', color_pildora = $2, updated_at = NOW() WHERE id = $1`, [grupo[1].id, AZUL_PVPR]);
+      for (const r of grupo.slice(2)) await pool.query(`UPDATE lamina_recuadro SET activo = FALSE, updated_at = NOW() WHERE id = $1`, [r.id]);
+      continue;
+    }
+    if (d.fuente_pvpr === 'solo_pvl' || d.pvpr == null) continue;   // sin PVPR que poner
+    // Solo venia el PVL impreso: el PVPR azul se coloca en un hueco libre (debajo / derecha / bajando).
+    const r = grupo[0]; const w = r.ancho * 1.3, h = r.alto;
+    const cands: { x: number; y: number }[] = [{ x: r.x, y: r.y + r.alto * 1.18 + 0.15 }, { x: r.x + r.ancho * 1.2 + 0.6, y: r.y }];
+    for (let yy = r.y + r.alto * 1.4; yy < r.y + r.alto * 4.2; yy += 0.2) {
+      const cruza = todos.some((o: any) => o !== r && o.campo !== 'oferta' && o.y > r.y + 0.3 && o.y < yy + r.alto && o.x < r.x + w && o.x + o.ancho > r.x);
+      if (cruza) break;
+      cands.push({ x: r.x, y: +yy.toFixed(2) });
+    }
+    const m = await imagen();
+    let ok: any = null;
+    for (const k of cands) {
+      const q = { x0: k.x - 0.1, y0: k.y, x1: k.x + w + 0.1, y1: k.y + h };
+      if (q.x1 > 98.5 || q.y1 > 99.6 || choca(q)) continue;
+      if (!vacia(m, k.x, k.y + 0.05, w, h - 0.1)) continue;
+      ok = k; break;
+    }
+    if (!ok) { dudas.push(`Sin hueco para el PVPR azul de ${nombre}: colocarlo a mano`); continue; }
+    ocupado.push({ x0: ok.x - 0.1, y0: ok.y, x1: ok.x + w + 0.1, y1: ok.y + h });
+    await pool.query(
+      `INSERT INTO lamina_recuadro (sheet_id, zone_id, product_id, campo, x, y, ancho, alto, tam_rel, color_fondo, color_pildora, divisor, manda_impreso, activo, origen, nota)
+       VALUES ($1,$2,$3,'pvpr',$4,$5,$6,$7,$8,'none',$9,$10,FALSE,TRUE,'ia','Auto: PVPR bajo el PVL (oferta normal)')`,
+      [sheetId, r.zone_id, r.product_id, +ok.x.toFixed(3), +ok.y.toFixed(3), +w.toFixed(3), +h.toFixed(3), r.tam_rel, AZUL_PVPR, r.divisor]);
+  }
+}
+
+// Laminas nuevas preparadas solas que esperan el visto bueno del admin.
+app.get('/api/etiqueta-auto/por-revisar', verifyToken, requireRealAdmin, async (_req: AuthRequest, res: Response) => {
+  try {
+    const r = await pool.query(
+      `SELECT s.id, s.titulo, s.orden, s.numero_fijo, s.catalog_id, c.name AS catalogo, s.etiqueta_auto_at, s.etiqueta_auto_estado, s.etiqueta_auto_nota
+         FROM sheets s JOIN catalogs c ON c.id = s.catalog_id
+        WHERE s.etiqueta_auto_at IS NOT NULL AND s.etiqueta_revisada_at IS NULL AND s.retirada_at IS NULL AND c.especial IS NULL
+        ORDER BY s.etiqueta_auto_at DESC LIMIT 200`);
+    res.json({ success: true, laminas: r.rows.map((x: any) => ({ ...x, dudas: x.etiqueta_auto_nota ? JSON.parse(x.etiqueta_auto_nota) : [] })) });
+  } catch (e) { res.status(500).json({ success: false, error: (e as Error).message }); }
+});
+
+// Rehacer la etiqueta automatica de una lamina (borra la IA anterior, no lo hecho a mano).
+app.post('/api/sheets/:id/etiqueta-auto', verifyToken, requireRealAdmin, async (req: AuthRequest, res: Response) => {
+  try {
+    const ok = await encolarEtiquetaAuto(Number(req.params.id), true);
+    if (!ok) { res.status(400).json({ success: false, error: 'Esta lámina no es de un catálogo maestro con la etiqueta nueva en prueba o activa' }); return; }
+    res.json({ success: true, estado: 'pendiente' });
+  } catch (e) { res.status(500).json({ success: false, error: (e as Error).message }); }
+});
+
 
 // ============================================================================
 // ASIGNACIONES de catalogos a comerciales
@@ -6504,6 +6762,7 @@ app.post('/api/catalogs/:id/sheets/from-pdf', verifyToken, requireAdmin, uploadP
       await repartirLaminaNueva(r.rows[0].id);
       // Generar tags con IA en background
       generarTagsBackground(r.rows[0].id, rutaAbs, r.rows[0].titulo);
+      void encolarEtiquetaAuto(r.rows[0].id);   // v380
       ordenSiguiente++;
     }
 
@@ -10884,16 +11143,22 @@ app.get('/api/sheets/:sheetId/etiqueta-nueva', verifyToken, async (req: AuthRequ
   try {
     const sheetId = Number(req.params.sheetId);
     const sh = await pool.query(
-      `SELECT s.id, s.etiqueta_revisada_at, s.etiqueta_revisada_por, c.id AS catalog_id, COALESCE(c.etiqueta_nueva,'no') AS estado
+      `SELECT s.id, s.etiqueta_revisada_at, s.etiqueta_revisada_por, s.etiqueta_auto_at, s.etiqueta_auto_estado, s.etiqueta_auto_nota,
+              c.id AS catalog_id, COALESCE(c.etiqueta_nueva,'no') AS estado
          FROM sheets s JOIN catalogs c ON c.id = s.catalog_id WHERE s.id = $1`, [sheetId]);
     if (!sh.rows.length) { res.status(404).json({ success: false, error: 'Lámina no encontrada' }); return; }
     const s = sh.rows[0];
     const esAdmin = (req.user as any)?.role === 'admin' || !!(req.user as any)?._realAdminId;
-    if (s.estado !== 'activa' && !esAdmin) { res.json({ success: true, estado: s.estado, visible: false }); return; }
+    // v380 Lamina nueva preparada sola: el comercial no la ve hasta que el admin la revisa.
+    const autoSinRevisar = !!s.etiqueta_auto_at && !s.etiqueta_revisada_at;
+    if ((s.estado !== 'activa' || autoSinRevisar) && !esAdmin) { res.json({ success: true, estado: s.estado, visible: false }); return; }
     const E = await _cargarEtiquetaLamina(sheetId);
+    let dudas: string[] = [];
+    try { dudas = s.etiqueta_auto_nota ? JSON.parse(s.etiqueta_auto_nota) : []; } catch { dudas = [String(s.etiqueta_auto_nota)]; }
     res.json({
       success: true, visible: true, estado: s.estado, catalog_id: s.catalog_id,
-      revisada_at: s.etiqueta_revisada_at, revisada_por: s.etiqueta_revisada_por, ...E
+      revisada_at: s.etiqueta_revisada_at, revisada_por: s.etiqueta_revisada_por,
+      auto: s.etiqueta_auto_at ? { at: s.etiqueta_auto_at, estado: s.etiqueta_auto_estado, dudas } : null, ...E
     });
   } catch (e) { res.status(500).json({ success: false, error: (e as Error).message }); }
 });
@@ -11068,9 +11333,12 @@ async function _prepararTablasEtiqueta(E: any, sheetId: number): Promise<void> {
 // 'prueba' = solo si la pide el admin con la etiqueta encendida (verPrueba). Si no, null.
 async function _etiquetaPdfSiToca(sheetId: number, verPrueba: boolean): Promise<any | null> {
   const r = await pool.query(
-    `SELECT COALESCE(c.etiqueta_nueva,'no') AS estado FROM sheets s JOIN catalogs c ON c.id = s.catalog_id WHERE s.id = $1`, [sheetId]);
+    `SELECT COALESCE(c.etiqueta_nueva,'no') AS estado, (s.etiqueta_auto_at IS NOT NULL AND s.etiqueta_revisada_at IS NULL) AS auto_sin_revisar
+       FROM sheets s JOIN catalogs c ON c.id = s.catalog_id WHERE s.id = $1`, [sheetId]);
   const estado = r.rows[0]?.estado || 'no';
   if (!(estado === 'activa' || (estado === 'prueba' && verPrueba))) return null;
+  if (r.rows[0]?.auto_sin_revisar && !verPrueba) return null;   // v380 nueva sin revisar
+
   const E = await _cargarEtiquetaLamina(sheetId);
   if (!E.pildoras.length && !E.ofertas.length && !E.bloques.length && !E.zonas_baja.length && !E.tablas.length) return null;
   await _prepararTablasEtiqueta(E, sheetId);
@@ -11510,11 +11778,19 @@ app.post('/api/sheets/:sheetId/recuadros/muestrear', verifyToken, requireRealAdm
 // lo casa con un producto de la lamina y crea los recuadros (origen=ia) para revisar.
 app.post('/api/sheets/:sheetId/detect-precios-ia', verifyToken, requireAdmin, async (req: AuthRequest, res: Response) => {
   try {
-    const sheetId = Number(req.params.sheetId);
+    const r = await detectarPreciosLamina(Number(req.params.sheetId));
+    if (r.error) { res.status(r.status || 500).json({ success: false, error: r.error }); return; }
+    res.json({ success: true, ...r });
+  } catch (e) { res.status(500).json({ success: false, error: (e as Error).message }); }
+});
+
+// v380 El cuerpo de «Detectar precios» como funcion: lo usa tambien la etiqueta automatica.
+async function detectarPreciosLamina(sheetId: number): Promise<any> {
+  {
     const s = await pool.query('SELECT imagen_path FROM sheets WHERE id=$1', [sheetId]);
-    if (!s.rows.length) { res.status(404).json({ success: false, error: 'Lamina no encontrada' }); return; }
+    if (!s.rows.length) return { status: 404, error: 'Lamina no encontrada' };
     const abs = resolverRutaImagen(s.rows[0].imagen_path, UPLOADS_DIR);
-    if (!abs || !fs.existsSync(abs)) { res.status(400).json({ success: false, error: 'Imagen no existe en disco' }); return; }
+    if (!abs || !fs.existsSync(abs)) return { status: 400, error: 'Imagen no existe en disco' };
 
     // Zonas de producto YA verificadas (product_id correcto y aprobado a mano) + precios BD.
     // ANCLAMOS TODO A ELLAS: el precio se busca DENTRO de su zona -> el product_id sale de
@@ -11530,7 +11806,7 @@ app.post('/api/sheets/:sheetId/detect-precios-ia', verifyToken, requireAdmin, as
     const soloDig = (s: any) => String(s || '').replace(/\D/g, '');
 
     const detec = await detectarPreciosIA(abs);
-    if (detec === null) { res.status(500).json({ success: false, error: 'La IA no respondio: ' + (ultimoErrorIA() || '') }); return; }
+    if (detec === null) return { status: 500, error: 'La IA no respondio: ' + (ultimoErrorIA() || '') };
 
     // Separador decimal de la lamina por MAYORIA de lo que leyo la IA (consistencia).
     const nComa = detec.filter(d => d.sep_decimal === ',').length;
@@ -11647,9 +11923,9 @@ app.post('/api/sheets/:sheetId/detect-precios-ia', verifyToken, requireAdmin, as
     // La IA los mide uno a uno y de vez en cuando se pasa (pilla la raya de la tabla o
     // el rabo de una coma) y ese precio sale gigante. Se igualan al terminar.
     const igualados = await homogeneizarRecuadrosLamina(sheetId);
-    res.json({ success: true, creados, con_revisar, total_detectados: detec.length, descartados_fuera, zonas_producto: zonas.length, igualados, detalle });
-  } catch (e) { res.status(500).json({ success: false, error: (e as Error).message }); }
-});
+    return { creados, con_revisar, total_detectados: detec.length, descartados_fuera, zonas_producto: zonas.length, igualados, detalle };
+  }
+}
 
 // ============================================================================
 // IGUALAR EL TAMANO DE LOS PRECIOS DE UNA LAMINA
@@ -17524,6 +17800,8 @@ initDB().then(() => {
   // Keep-alive timeout > 60s para no cortar peticiones largas (PDF, ZIP)
   server.keepAliveTimeout = 120_000;
   server.headersTimeout = 125_000;
+  // v380 Etiquetas automaticas que se quedaron a medias por un reinicio.
+  setTimeout(() => { void retomarColaEtiquetaAuto(); }, 20_000);
 }).catch(e => {
   console.error('❌ Error fatal al arrancar - DETALLE COMPLETO:');
   console.error('  Tipo:', typeof e);
