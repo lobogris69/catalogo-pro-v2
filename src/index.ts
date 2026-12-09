@@ -6494,6 +6494,66 @@ async function _buscarPorCnCorregido(cn: string | null, descripcion: string | nu
 
 // Articulo que no esta en Sage: se busca en la TARIFA del laboratorio (CN o referencia).
 // Si la linea ya tiene articulo, ese; si no, se crea el PROVISIONAL con sus precios.
+// v386 Imagen en gris (para medir tinta).
+async function _imagenGris(abs: string): Promise<{ data: Buffer; W: number; H: number }> {
+  const o = await sharp(abs).flatten({ background: '#ffffff' }).greyscale().raw().toBuffer({ resolveWithObject: true });
+  return { data: o.data, W: o.info.width, H: o.info.height };
+}
+
+// v386 Tamaño de letra de las pastillas automáticas: la mediana de las ya puestas a mano en el
+// MISMO catálogo (VCS 1,25; Essity 1,8; Lomhifar 2,1). Sin bastantes, la de todos los catálogos.
+async function _tamPildoraCatalogo(catalogId: number): Promise<number | null> {
+  const q = async (porCat: boolean) => (await pool.query(
+    `SELECT count(*)::int n, percentile_cont(0.5) WITHIN GROUP (ORDER BY r.tam_rel) tam
+       FROM lamina_recuadro r JOIN sheets s ON s.id = r.sheet_id
+      WHERE r.activo AND r.campo IN ('pvf','pvpr') AND NOT COALESCE(r.en_forma, FALSE) AND r.color_pildora IS NULL
+        AND s.etiqueta_auto_at IS NULL ${porCat ? 'AND s.catalog_id = $1' : ''}`, porCat ? [catalogId] : [])).rows[0];
+  const a = await q(true);
+  if (a.n >= 10 && Number(a.tam) > 0) return +Number(a.tam).toFixed(3);
+  const b = await q(false);
+  return b.n >= 10 && Number(b.tam) > 0 ? +Number(b.tam).toFixed(3) : null;
+}
+
+// v386 BLOQUE DE TINTA del precio alrededor de (cx, cy) en %. Columnas con tinta en una franja de
+// ±0,6 % de alto; el bloque se corta en el primer hueco blanco de ≥ 0,35 % del ancho, así no se
+// come la píldora de oferta de al lado. Una píldora oscura («PVP 9,08 €») es UN bloque. Devuelve
+// los bordes en % o null si en ±3 % no hay tinta.
+function _cajaPorTinta(m: { data: Buffer; W: number; H: number }, cx: number, cy: number): { x0: number; x1: number; y0: number; y1: number } | null {
+  const { data, W, H } = m;
+  const px = (x: number, y: number) => data[y * W + x];
+  const yc = Math.round(cy / 100 * H), bandaY = Math.max(2, Math.round(0.006 * H));
+  const ya = Math.max(0, yc - bandaY), yb = Math.min(H - 1, yc + bandaY);
+  // Fondo = valor más repetido en la franja (casi siempre blanco).
+  const hist = new Array(256).fill(0);
+  for (let y = ya; y <= yb; y++) for (let x = 0; x < W; x += 2) hist[px(x, y)]++;
+  const fondo = hist.indexOf(Math.max(...hist));
+  const tinta = (x: number, y0: number, y1: number) => { for (let y = y0; y <= y1; y++) if (Math.abs(px(x, y) - fondo) > 60) return true; return false; };
+  let x = Math.round(cx / 100 * W);
+  if (!tinta(x, ya, yb)) {
+    let hall = -1;
+    for (let d = 1; d <= Math.round(0.03 * W) && hall < 0; d++) {
+      if (x - d >= 0 && tinta(x - d, ya, yb)) hall = x - d; else if (x + d < W && tinta(x + d, ya, yb)) hall = x + d;
+    }
+    if (hall < 0) return null;
+    x = hall;
+  }
+  const hueco = Math.max(3, Math.round(0.0035 * W));
+  let x0 = x, x1 = x, blanco = 0;
+  for (let i = x - 1; i >= 0; i--) { if (tinta(i, ya, yb)) { x0 = i; blanco = 0; } else if (++blanco >= hueco) break; }
+  blanco = 0;
+  for (let i = x + 1; i < W; i++) { if (tinta(i, ya, yb)) { x1 = i; blanco = 0; } else if (++blanco >= hueco) break; }
+  // Alto: filas con tinta dentro de esas columnas, hacia arriba y abajo desde el centro.
+  const filaTinta = (y: number) => { for (let i = x0; i <= x1; i++) if (Math.abs(px(i, y) - fondo) > 60) return true; return false; };
+  const huecoY = Math.max(2, Math.round(0.002 * H));
+  let y0 = yc, y1 = yc; blanco = 0;
+  for (let j = yc; j >= Math.max(0, yc - Math.round(0.03 * H)); j--) { if (filaTinta(j)) { y0 = j; blanco = 0; } else if (++blanco >= huecoY) break; }
+  blanco = 0;
+  for (let j = yc; j <= Math.min(H - 1, yc + Math.round(0.03 * H)); j++) { if (filaTinta(j)) { y1 = j; blanco = 0; } else if (++blanco >= huecoY) break; }
+  const r = { x0: x0 / W * 100, x1: (x1 + 1) / W * 100, y0: y0 / H * 100, y1: (y1 + 1) / H * 100 };
+  if (r.x1 - r.x0 < 0.5 || r.x1 - r.x0 > 30 || r.y1 - r.y0 < 0.3 || r.y1 - r.y0 > 6) return null;
+  return r;
+}
+
 // v385 ¿El artículo encontrado por código se parece a lo que la IA leyó en la lámina? Si lo
 // leído no trae palabras útiles, se acepta. Basta UNA palabra en común (5 primeras letras).
 async function _nombreCuadraConLeido(productId: number, descripcion: string | null): Promise<boolean> {
@@ -6574,7 +6634,7 @@ async function prepararEtiquetaAuto(sheetId: number): Promise<void> {
   }
 
   // 2) PRECIOS con IA (borra solo los recuadros 'ia' anteriores).
-  const pr = await detectarPreciosLamina(sheetId);
+  const pr = await detectarPreciosLamina(sheetId, true);
   if (pr.error) throw new Error(pr.error);
   if (pr.con_revisar) dudas.push(`${pr.con_revisar} precio(s) con poca seguridad de la IA: comprobar que cada pastilla está en su artículo`);
 
@@ -11849,12 +11909,16 @@ app.post('/api/sheets/:sheetId/detect-precios-ia', verifyToken, requireAdmin, as
 });
 
 // v380 El cuerpo de «Detectar precios» como funcion: lo usa tambien la etiqueta automatica.
-async function detectarPreciosLamina(sheetId: number): Promise<any> {
+async function detectarPreciosLamina(sheetId: number, auto = false): Promise<any> {
   {
-    const s = await pool.query('SELECT imagen_path FROM sheets WHERE id=$1', [sheetId]);
+    const s = await pool.query('SELECT imagen_path, catalog_id FROM sheets WHERE id=$1', [sheetId]);
     if (!s.rows.length) return { status: 404, error: 'Lamina no encontrada' };
     const abs = resolverRutaImagen(s.rows[0].imagen_path, UPLOADS_DIR);
     if (!abs || !fs.existsSync(abs)) return { status: 400, error: 'Imagen no existe en disco' };
+    // v386 Etiqueta automática: la caja sale del BLOQUE DE TINTA del precio y la letra del
+    // tamaño de las pastillas ya revisadas del catálogo (ver _cajaPorTinta / _tamPildoraCatalogo).
+    const imgAuto = auto ? await _imagenGris(abs) : null;
+    const tamAuto = auto ? await _tamPildoraCatalogo(Number(s.rows[0].catalog_id)) : null;
 
     // Zonas de producto YA verificadas (product_id correcto y aprobado a mano) + precios BD.
     // ANCLAMOS TODO A ELLAS: el precio se busca DENTRO de su zona -> el product_id sale de
@@ -11933,6 +11997,15 @@ async function detectarPreciosLamina(sheetId: number): Promise<any> {
         const bajo = Math.max(clipZona.y + clipZona.alto, d.box.y + d.box.height + 1);
         const clip = { ...clipZona, alto: bajo - clipZona.y };
         const ref = await refinarRecuadroPrecio(abs, { x: d.box.x, y: d.box.y, ancho: d.box.width, alto: d.box.height }, clip);
+        if (ref && imgAuto) {
+          const g = _cajaPorTinta(imgAuto, d.box.x + d.box.width / 2, d.box.y + d.box.height / 2);
+          if (g) {
+            // La tapa del visor mide ancho × 1,15 y alto × 1,25: se calcula para que tape justo el bloque.
+            const alto = (g.y1 - g.y0) / 1.25, cy = (g.y0 + g.y1) / 2;
+            Object.assign(ref, { x: +g.x0.toFixed(3), ancho: +((g.x1 - g.x0) / 1.15).toFixed(3), alto: +alto.toFixed(3), y: +(cy - alto / 2).toFixed(3) });
+          }
+          if (tamAuto) ref.tam_rel = tamAuto;
+        }
         if (ref) refs.push({ ref, valorIA: (typeof d.valor === 'number' ? d.valor : null), tipoIA: d.tipo, cnIA: soloDig(d.codigo_nacional) });
       }
       if (!refs.length) continue;
