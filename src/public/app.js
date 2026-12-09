@@ -5210,7 +5210,7 @@ function _valorPildoraEtqSage(r, val, pvprSage, pvl) {
     const raw = Number(pvprSage), L = Number(pvl) || 0;
     if (L > 0 && Math.abs(raw - L) < 0.011) return null;   // v367 PVPR = PVL copiado (mismo criterio que el servidor)
     if (L > 0 && raw > L) return Math.round(raw / dv * 100) / 100;
-    if (!(L > 0) || raw > L / dv * 1.03) return raw;
+    if (!(L > 0) || (raw > L / dv * 1.03 && raw <= L / dv * 4)) return raw;   // v376 mismo criterio que el servidor
     return null;
   }
   if (val == null || val === '' || !isFinite(Number(val))) return null;

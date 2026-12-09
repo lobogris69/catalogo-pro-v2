@@ -10922,7 +10922,9 @@ function _valorPildoraSage(r: any, val: any, pvprSage?: any, pvl?: any): number 
     // L32 9-dic), no el de la unidad. Antes salía 119,28 € como PVP de un stick.
     if (L > 0 && Math.abs(raw - L) < 0.011) return null;
     if (L > 0 && raw > L) return Math.round(raw / dv0 * 100) / 100;
-    if (!(L > 0) || raw > L / dv0 * 1.03) return raw;
+    // v376 Ni el del expositor (≤ su PVL) ni el de una unidad (> 4 × su PVL): dato roto de Sage
+    // (Llorca perfilador, lámina 217: PVPR 123,42 € con PVL de expositor 165,60 €) → no vale.
+    if (!(L > 0) || (raw > L / dv0 * 1.03 && raw <= L / dv0 * 4)) return raw;
     return null;
   }
   if (val == null || val === '') return null;
