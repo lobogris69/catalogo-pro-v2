@@ -10820,7 +10820,9 @@ async function datosEtiquetaNueva(productIds: number[]): Promise<Record<number, 
     // v358 PVPR en bruto de Sage (sin el filtro «mayor que el PVL»): lo usan las píldoras con divisor.
     const pvprSage: number | null = p.solo_pvl ? null : (enSage ? (num(p.precio_pvpr_1) ?? num(p.precio_pvp)) : num(p.precio_pvp));
     if (p.solo_pvl) { fuentePvpr = 'solo_pvl'; }
-    else if (t && t.n_mas_n && pvl != null) { pvpr = Math.round(pvl * 2 * 100) / 100; fuentePvpr = 'n_mas_n'; }
+    // v378 (Fernando, 9-dic): en las líneas 1+1 el PVPR es el de la TARIFA (Excel VCS: champú 500 ml
+    //   PVL 11,75 / PVPR 11,01). Antes se pintaba PVL × 2 (23,50 €): el doble del precio real.
+    else if (t && t.n_mas_n && num(t.pvpr) != null) { pvpr = num(t.pvpr); fuentePvpr = 'tarifa'; }
     else {
       const sPvpr = enSage ? (num(p.precio_pvpr_1) ?? num(p.precio_pvp)) : num(p.precio_pvp);
       const tPvpr = t ? num(t.pvpr) : null;
