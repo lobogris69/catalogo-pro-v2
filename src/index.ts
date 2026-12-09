@@ -6494,7 +6494,18 @@ async function _buscarPorCnCorregido(cn: string | null, descripcion: string | nu
 
 // Articulo que no esta en Sage: se busca en la TARIFA del laboratorio (CN o referencia).
 // Si la linea ya tiene articulo, ese; si no, se crea el PROVISIONAL con sus precios.
-async function _articuloDesdeTarifa(cn: string | null, fab: string | null, origen: string): Promise<number | null> {
+// v385 ¿El artículo encontrado por código se parece a lo que la IA leyó en la lámina? Si lo
+// leído no trae palabras útiles, se acepta. Basta UNA palabra en común (5 primeras letras).
+async function _nombreCuadraConLeido(productId: number, descripcion: string | null): Promise<boolean> {
+  const pd = _palabras(String(descripcion || ''));
+  if (!pd.size) return true;
+  const r = await pool.query(`SELECT nombre FROM products WHERE id = $1`, [productId]);
+  let n = 0; _palabras(String(r.rows[0]?.nombre || '')).forEach(w => { if (pd.has(w)) n++; });
+  return n >= 1;
+}
+
+// soloEnlazada = solo si la línea de tarifa ya está cruzada con un artículo (no crea provisional).
+async function _articuloDesdeTarifa(cn: string | null, fab: string | null, origen: string, soloEnlazada = false): Promise<number | null> {
   const d = String(cn || '').replace(/\D/g, '');
   const ref = String(fab || '').replace(/[.\s\-\/]/g, '');
   if (d.length < 6 && ref.length < 3) return null;
@@ -6507,7 +6518,7 @@ async function _articuloDesdeTarifa(cn: string | null, fab: string | null, orige
   if (r.rows.length !== 1) return null;   // ninguna o dudosa: no se inventa
   const l = r.rows[0];
   if (l.product_id) return Number(l.product_id);
-  if (!(Number(l.pvl) > 0)) return null;
+  if (soloEnlazada || !(Number(l.pvl) > 0)) return null;
   const seq = await pool.query(`SELECT COALESCE(MAX(SUBSTRING(codigo FROM 6)::int), 0) + 1 AS n FROM products WHERE codigo ~ '^PEND-[0-9]+$'`);
   const ins = await pool.query(
     `INSERT INTO products (codigo, nombre, ean, precio_pvp, precio_pvf, tipo, notas_admin, pendiente_alta, pendiente_desde, pendiente_solicitante, codigo_proveedor)
@@ -6537,7 +6548,13 @@ async function prepararEtiquetaAuto(sheetId: number): Promise<void> {
       // v381 El C.N. leído puede traer dos cifras cambiadas de sitio (prueba v380: 198935.4 por
       // 198395.4). Si el dígito de control no cuadra, se prueban las variantes que sí cuadran.
       const origenProv = 'Lámina nueva: ' + String(s.rows[0].catalogo || '');
-      let pid: number | null = await buscarProductoDeZona(z.codigo_nacional, z.codigo_fabricante, null);
+      // v385 1º la TARIFA ya cruzada (su cruce comprueba nombres): en Sage un código de 6 cifras
+      // puede ser OTRO artículo (VCS: 202765 es un hair serum de baja; el Low Poo es el 180302).
+      let pid: number | null = await _articuloDesdeTarifa(z.codigo_nacional, z.codigo_fabricante, origenProv, true);
+      if (!pid) {
+        const p = await buscarProductoDeZona(z.codigo_nacional, z.codigo_fabricante, null);
+        if (p && await _nombreCuadraConLeido(p, z.descripcion)) pid = p;
+      }
       if (!pid) pid = await _articuloDesdeTarifa(z.codigo_nacional, null, origenProv);
       if (!pid) pid = await _buscarPorCnCorregido(z.codigo_nacional, z.descripcion, origenProv);
       if (!pid) pid = await buscarProductoDeZona(null, z.codigo_fabricante, z.descripcion);
@@ -11846,7 +11863,9 @@ async function detectarPreciosLamina(sheetId: number): Promise<any> {
       `SELECT z.id AS zone_id, z.product_id, z.x, z.y, z.ancho, z.alto,
               p.codigo AS producto_codigo,
               COALESCE(p.precio_pvf_1, p.precio_pvf)  AS bd_pvf,
-              COALESCE(p.precio_pvpr_1, p.precio_pvp) AS bd_pvpr
+              COALESCE(p.precio_pvpr_1, p.precio_pvp) AS bd_pvpr,
+              (SELECT max(l.pvl)  FROM tarifa_lab_linea l JOIN tarifa_lab t ON t.id = l.tarifa_id AND t.activa WHERE l.product_id = z.product_id) AS tar_pvl,
+              (SELECT max(l.pvpr) FROM tarifa_lab_linea l JOIN tarifa_lab t ON t.id = l.tarifa_id AND t.activa WHERE l.product_id = z.product_id) AS tar_pvpr
          FROM sheet_zones z JOIN products p ON p.id = z.product_id
         WHERE z.sheet_id = $1 AND z.product_id IS NOT NULL`, [sheetId]);
     const zonas = zr.rows;
@@ -11900,7 +11919,7 @@ async function detectarPreciosLamina(sheetId: number): Promise<any> {
       // artículo, pero le caen los precios de los dos. Si alguno se parece (±25 %) a un precio
       // de la BD del artículo, los que no se parecen son de otro artículo y se descartan.
       if (dets.length > 1) {
-        const bd = [z.bd_pvf, z.bd_pvpr].map((v: any) => Number(v)).filter((v: number) => v > 0);
+        const bd = [z.bd_pvf, z.bd_pvpr, z.tar_pvl, z.tar_pvpr].map((v: any) => Number(v)).filter((v: number) => v > 0);
         const cerca = (d: any) => typeof d.valor === 'number' && bd.some((b: number) => Math.abs(d.valor - b) / b <= 0.25);
         if (bd.length && dets.some(cerca)) { descartados_fuera += dets.filter(d => !cerca(d)).length; dets = dets.filter(cerca); }
       }
