@@ -2121,7 +2121,7 @@ app.get('/api/health', async (_req, res) => {
       // Marca del build: se sube A MANO en cada cambio de BACKEND. Sin esto no hay
       // forma de saber si Railway ya sirve el codigo nuevo (el APP_VERSION del
       // frontend solo delata los cambios de app.js) y se acaba depurando a ciegas.
-      build: 'v364-aviso-productos-nuevos-9dic',
+      build: 'v367-pvpr-copiado-expositor-9dic',
       service: 'CatalogPRO v2',
       db_ms: Date.now() - t0,
       uptime_s: Math.round(process.uptime()),
@@ -10813,6 +10813,9 @@ function _valorPildora(r: any, val: any, pvprSage?: any, pvl?: any): number | nu
   const dv0 = Number(r && r.divisor) || 0;
   if (r && r.campo === 'pvpr' && dv0 > 1 && pvprSage != null && pvprSage !== '' && Number(pvprSage) > 0) {
     const raw = Number(pvprSage), L = Number(pvl) || 0;
+    // v367 PVPR = PVL del expositor: es el PVL copiado en el campo PVPR (error de Sage, Llorca
+    // L32 9-dic), no el de la unidad. Antes salía 119,28 € como PVP de un stick.
+    if (L > 0 && Math.abs(raw - L) < 0.011) return null;
     if (L > 0 && raw > L) return Math.round(raw / dv0 * 100) / 100;
     if (!(L > 0) || raw > L / dv0 * 1.03) return raw;
     return null;
