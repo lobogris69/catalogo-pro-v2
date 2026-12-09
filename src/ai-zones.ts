@@ -456,6 +456,43 @@ export interface PrecioDetectado {
   box: { x: number; y: number; width: number; height: number };
 }
 
+/**
+ * v381 (9-dic-2026) SEGUNDA PASADA CON ZOOM. Mirando la lamina entera, la IA lee bien el
+ * precio pero su caja puede caer un 3 % desviada (prueba v380: VCS «PVP 9,08 €» quedo sobre
+ * «750 ml», la linea de encima). Se recorta una ventana alrededor de la caja, se amplia y se
+ * pide SOLO la caja de ese numero. Devuelve la caja corregida en % de la lamina, o null.
+ */
+export async function afinarCajaPrecioIA(rutaImagenAbs: string, box: { x: number; y: number; width: number; height: number }, valor: number): Promise<{ x: number; y: number; width: number; height: number } | null> {
+  const client = getClient();
+  if (!client) return null;
+  try {
+    const meta = await sharp(rutaImagenAbs).metadata();
+    const W = meta.width || 0, H = meta.height || 0;
+    if (!W || !H) return null;
+    const x0 = Math.max(0, box.x - 8), x1 = Math.min(100, box.x + box.width + 8);
+    const y0 = Math.max(0, box.y - 6), y1 = Math.min(100, box.y + box.height + 6);
+    const ext = { left: Math.round(x0 / 100 * W), top: Math.round(y0 / 100 * H), width: Math.round((x1 - x0) / 100 * W), height: Math.round((y1 - y0) / 100 * H) };
+    if (ext.width < 10 || ext.height < 10) return null;
+    const crop = await sharp(rutaImagenAbs).extract(ext).resize({ width: Math.max(ext.width, 900), withoutEnlargement: false }).png().toBuffer();
+    const txt = String(valor.toFixed(2));
+    const resp = await client.chat.completions.create({
+      model: 'gpt-4o', max_tokens: 300, temperature: 0,
+      response_format: { type: 'json_object' },
+      messages: [
+        { role: 'system', content: `Recibes un RECORTE de una lamina de catalogo. Busca el precio impreso ${txt} (puede ir con coma: ${txt.replace('.', ',')}). Devuelve la caja que envuelve SOLO ese numero (con el simbolo de moneda si lo lleva, sin rotulos como "PVP"), en % del ancho y alto de ESTE recorte. JSON: {"encontrado":true,"box":{"x":..,"y":..,"width":..,"height":..}} o {"encontrado":false}. Sin explicaciones.` },
+        { role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,' + crop.toString('base64'), detail: 'high' } }] }
+      ]
+    });
+    const j = JSON.parse(resp.choices?.[0]?.message?.content || '{}');
+    const b = j?.box;
+    if (!j?.encontrado || !b || ![b.x, b.y, b.width, b.height].every((v: any) => Number.isFinite(Number(v)))) return null;
+    const fx = (x1 - x0) / 100, fy = (y1 - y0) / 100;
+    const out = { x: x0 + Number(b.x) * fx, y: y0 + Number(b.y) * fy, width: Number(b.width) * fx, height: Number(b.height) * fy };
+    if (out.width < 0.3 || out.height < 0.2 || out.width > 30 || out.height > 10) return null;
+    return out;
+  } catch { return null; }
+}
+
 /** Vision: localiza la caja de cada NUMERO de precio en la lamina. */
 export async function detectarPreciosIA(rutaImagenAbs: string): Promise<PrecioDetectado[] | null> {
   _ultimoError = null;

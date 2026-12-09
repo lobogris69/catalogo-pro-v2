@@ -49,7 +49,7 @@ import {
   GENERAL_FOLDER
 } from './mega';
 import { generarTagsIA, resolverRutaImagen } from './ai-tags';
-import { detectarZonasIA, ultimoErrorIA, refinarRecuadroPrecio, detectarPreciosIA } from './ai-zones';
+import { detectarZonasIA, ultimoErrorIA, refinarRecuadroPrecio, detectarPreciosIA, afinarCajaPrecioIA } from './ai-zones';
 import { parseExcelTabla, computarTabla, renderTablaExpositor, resumenExcel, detectarViva, vivificarTabla, cn6DeCelda, claveDeCelda } from './expositor-tablas';
 import { registrarWebPublica } from './web-publica';
 import { registrarAreaClientes } from './area-clientes';
@@ -6451,6 +6451,21 @@ async function retomarColaEtiquetaAuto(): Promise<void> {
   } catch (e) { console.warn('[etiqueta-auto] retomar:', (e as Error).message); }
 }
 
+// v381 C.N. leídos por la IA que cuadran con su dígito de control. Leído con 7 cifras y que
+// no cuadra: variantes con dos cifras vecinas intercambiadas que sí cuadren. Sin 7 cifras: tal cual.
+function _cnsLeidosValidos(cn: string | null): (string | null)[] {
+  const d = String(cn || '').replace(/\D/g, '');
+  if (d.length !== 7) return [d || null];
+  if (cnConControl(d.slice(0, 6)) === d) return [d];
+  const out: string[] = [];
+  for (let i = 0; i < 6; i++) {
+    const a = d.split(''); [a[i], a[i + 1]] = [a[i + 1], a[i]];
+    const s = a.join('');
+    if (s !== d && cnConControl(s.slice(0, 6)) === s && !out.includes(s)) out.push(s);
+  }
+  return out.length ? out : [d];
+}
+
 // Articulo que no esta en Sage: se busca en la TARIFA del laboratorio (CN o referencia).
 // Si la linea ya tiene articulo, ese; si no, se crea el PROVISIONAL con sus precios.
 async function _articuloDesdeTarifa(cn: string | null, fab: string | null, origen: string): Promise<number | null> {
@@ -6493,13 +6508,19 @@ async function prepararEtiquetaAuto(sheetId: number): Promise<void> {
     if (zonas === null) throw new Error('la IA no respondió al buscar los artículos: ' + (ultimoErrorIA() || ''));
     let orden = 0;
     for (const z of zonas) {
-      let pid = await buscarProductoDeZona(z.codigo_nacional, z.codigo_fabricante, z.descripcion);
+      // v381 El C.N. leído puede traer dos cifras cambiadas de sitio (prueba v380: 198935.4 por
+      // 198395.4). Si el dígito de control no cuadra, se prueban las variantes que sí cuadran.
+      const cns = _cnsLeidosValidos(z.codigo_nacional);
+      let pid: number | null = null;
+      for (const c of cns) { pid = await buscarProductoDeZona(c, z.codigo_fabricante, null); if (pid) break; }
+      if (!pid) for (const c of cns) { pid = await _articuloDesdeTarifa(c, null, 'Lámina nueva: ' + String(s.rows[0].catalogo || '')); if (pid) break; }
+      if (!pid) pid = await buscarProductoDeZona(null, z.codigo_fabricante, z.descripcion);
       let fam: string | null = null;
       if (!pid && z.descripcion) {
         const f = await resolverFamilia(z.descripcion);
         if (f && f.variantes.length > 1) fam = z.descripcion;
       }
-      if (!pid && !fam) pid = await _articuloDesdeTarifa(z.codigo_nacional, z.codigo_fabricante, 'Lámina nueva: ' + String(s.rows[0].catalogo || ''));
+      if (!pid && !fam) pid = await _articuloDesdeTarifa(null, z.codigo_fabricante, 'Lámina nueva: ' + String(s.rows[0].catalogo || ''));
       const etiqueta = z.descripcion || z.codigo_fabricante || z.codigo_nacional || null;
       if (!pid && !fam) dudas.push(`Artículo sin identificar: «${String(etiqueta || 'sin nombre').substring(0, 60)}»${z.codigo_nacional ? ' (CN ' + z.codigo_nacional + ')' : ''}`);
       await pool.query(
@@ -11847,7 +11868,10 @@ async function detectarPreciosLamina(sheetId: number): Promise<any> {
       const clip = { x: z.x - 1, y: z.y - 1, ancho: z.ancho + 2, alto: z.alto + 5 };
       const refs: any[] = [];
       for (const d of dets) {
-        const ref = await refinarRecuadroPrecio(abs, { x: d.box.x, y: d.box.y, ancho: d.box.width, alto: d.box.height }, clip);
+        // v381 Segunda pasada con zoom: la caja de la lamina entera puede ir desviada.
+        let bx = d.box;
+        if (typeof d.valor === 'number' && d.valor > 0) { const a = await afinarCajaPrecioIA(abs, d.box, d.valor); if (a) bx = a; }
+        const ref = await refinarRecuadroPrecio(abs, { x: bx.x, y: bx.y, ancho: bx.width, alto: bx.height }, clip);
         if (ref) refs.push({ ref, valorIA: (typeof d.valor === 'number' ? d.valor : null), tipoIA: d.tipo, cnIA: soloDig(d.codigo_nacional) });
       }
       if (!refs.length) continue;
