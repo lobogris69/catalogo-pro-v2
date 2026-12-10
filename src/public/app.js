@@ -4,7 +4,7 @@
 // Versión visible de la app. IMPORTANTE: subirla a la vez que CACHE_VERSION en
 // sw.js (app.js y sw.js se cachean juntos en el shell del SW, así que esta
 // constante refleja la versión REALMENTE cargada, no la última del servidor).
-const APP_VERSION = 'v389 · 10 dic 2026';
+const APP_VERSION = 'v390 · 10 dic 2026';
 const API = '';
 
 // ============================================================================
@@ -5406,6 +5406,36 @@ function _anchoMaxPildora(r, todas) {
   return Math.max(Number(r.ancho), lim - x);
 }
 
+// v390 Letra mínima legible de una píldora, en % del ancho de la lámina (≈ 14 px en una tableta en
+// vertical, 11 pt en el PDF A4). Fernando, 10-dic: la 14 (1,3 %) y la 13 de antes (0,85 %) «no se
+// ven». Mismo valor en index.ts. Sin pisar la píldora de arriba o de abajo (_techoPildora).
+const PILDORA_MIN = 1.8;
+function _techoPildora(r, todas, hueco) {
+  const x = Number(r.x), cy = Number(r.y) + Number(r.alto) / 2;
+  let d = Infinity;
+  todas.forEach(o => {
+    if (o === r) return;
+    const ox = Number(o.x), ow = Number(o.ancho) * 1.4;
+    if (!(ox < x + hueco && ox + ow > x)) return;
+    const dc = Math.abs(Number(o.y) + Number(o.alto) / 2 - cy);
+    if (dc > 0.3 && dc < d) d = dc;
+  });
+  return d;
+}
+// Hueco hasta lo siguiente impreso de la fila (otra píldora u oferta), el límite medido
+// (ancho_max) o el borde; sin el tope de 1,4 veces el recuadro. Misma regla en index.ts.
+function _huecoPildora(r, todas) {
+  const x = Number(r.x), y = Number(r.y), h = Number(r.alto);
+  let lim = 99;
+  if (r.ancho_max != null && Number(r.ancho_max) > 0) lim = Math.min(lim, x + Math.max(Number(r.ancho_max), Number(r.ancho)));
+  todas.forEach(o => {
+    if (o === r) return;
+    const ox = Number(o.x), oy = Number(o.y), oh = Number(o.alto);
+    if (ox > x + 0.01 && oy < y + h && oy + oh > y) lim = Math.min(lim, ox - 0.3);
+  });
+  return Math.max(Number(r.ancho), lim - x);
+}
+
 function pintarEtiquetaNueva() {
   const capa = document.getElementById('visor-etiqueta-capa');
   const viejos = document.getElementById('visor-recuadros-capa');
@@ -5503,6 +5533,24 @@ function pintarEtiquetaNueva() {
     // (una pegatina en_forma solo se ajusta a sí misma; no entra en la columna)
     const f = q.r.en_forma ? fac[i] : Math.min(...pintadas.map((o, j) => !o.r.en_forma && o.base === q.base && Math.abs(Number(o.r.x) - Number(q.r.x)) < 1.5 ? fac[j] : 1));
     if (f < 1) q.s.style.fontSize = (parseFloat(q.s.style.fontSize) * f).toFixed(1) + 'px';
+  });
+  // v390 SUELO LEGIBLE (Fernando, 10-dic: «hay que hacer el hueco como sea»). Ninguna píldora por
+  // debajo de PILDORA_MIN (% del ancho de la lámina): se agranda hasta lo siguiente impreso; si
+  // aun así no cabe, sin «PVL/PVPR» delante; y solo si tampoco, se encoge. Misma regla en el PDF.
+  const altoPx = img && img.naturalWidth ? anchoPx * img.naturalHeight / img.naturalWidth : anchoPx * 1.414;
+  const vecinasEtq = [...(E.pildoras || []), ...(E.ofertas || [])];
+  pintadas.forEach(q => {
+    const hueco = _huecoPildora(q.r, vecinasEtq);
+    const minPx = Math.min(PILDORA_MIN * anchoPx / 100, _techoPildora(q.r, vecinasEtq, hueco) * altoPx / 100 * 0.92 / 1.31);
+    if (q.r.en_forma || parseFloat(q.s.style.fontSize) >= minPx - 0.05) return;
+    q.s.style.fontSize = minPx.toFixed(1) + 'px';
+    // Primero en su sitio normal sin rótulo; solo si no cabe, se alarga hasta lo siguiente impreso.
+    const normalPx = _anchoMaxPildora(q.r, vecinasEtq) * anchoPx / 100;
+    if (q.s.offsetWidth > normalPx) q.s.textContent = q.s.textContent.replace(/^(PVPR|PVL) /, '');
+    if (q.s.offsetWidth > q.p.clientWidth) q.p.style.width = Math.max(_anchoMaxPildora(q.r, vecinasEtq), hueco) + '%';
+    const mw = q.p.clientWidth;
+    if (q.s.offsetWidth > mw) q.s.textContent = q.s.textContent.replace(/^(PVPR|PVL) /, '');
+    if (q.s.offsetWidth > mw && mw > 0) q.s.style.fontSize = (minPx * mw / q.s.offsetWidth).toFixed(1) + 'px';
   });
   // 1b) OFERTAS (v352): hueco exacto de la oferta impresa. Manda la ficha de bonificaciones:
   //     sin ficha se deja lo impreso; «sin bonificación» tapa; si no, píldora granate. Si no

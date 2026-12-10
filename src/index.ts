@@ -11793,6 +11793,37 @@ function _tamBasePildora(r: any, mediana: number): number {
   return t > 0 && (t > m * 1.6 || t < m / 1.6) ? t : m;
 }
 
+// v390 Letra mínima legible de una píldora (% del ancho de la lámina) y hueco hasta lo siguiente
+// impreso de su fila. Fernando, 10-dic: la 14 (1,3 %) y la 13 de antes (0,85 %) «no se ven»; a
+// 1,5 % aún se quedan cortas junto a los precios impresos. 1,8 % ≈ 14 px en una tableta en vertical,
+// ≈ 11 pt en el PDF A4. Misma regla en el visor (app.js, PILDORA_MIN / _huecoPildora / _techoPildora).
+const PILDORA_MIN = 1.8;
+// Alto máximo de letra para no pisar la píldora de arriba o de abajo (en % del ALTO de la lámina,
+// distancia entre centros); Infinity si no tiene ninguna encima ni debajo.
+function _techoPildora(r: any, todas: any[], hueco: number): number {
+  const x = Number(r.x), cy = Number(r.y) + Number(r.alto) / 2;
+  let d = Infinity;
+  for (const o of todas) {
+    if (o === r) continue;
+    const ox = Number(o.x), ow = Number(o.ancho) * 1.4;
+    if (!(ox < x + hueco && ox + ow > x)) continue;
+    const dc = Math.abs(Number(o.y) + Number(o.alto) / 2 - cy);
+    if (dc > 0.3 && dc < d) d = dc;
+  }
+  return d;
+}
+function _huecoPildora(r: any, todas: any[]): number {
+  const x = Number(r.x), y = Number(r.y), h = Number(r.alto);
+  let lim = 99;
+  if (r.ancho_max != null && Number(r.ancho_max) > 0) lim = Math.min(lim, x + Math.max(Number(r.ancho_max), Number(r.ancho)));
+  for (const o of todas) {
+    if (o === r) continue;
+    const ox = Number(o.x), oy = Number(o.y), oh = Number(o.alto);
+    if (ox > x + 0.01 && oy < y + h && oy + oh > y) lim = Math.min(lim, ox - 0.3);
+  }
+  return Math.max(Number(r.ancho), lim - x);
+}
+
 // Ancho máximo (en % de la lámina) de una píldora: 1,4 veces su recuadro, sin pasar del
 // borde de la hoja ni del comienzo del siguiente precio de la misma fila. La misma regla
 // está en el visor (app.js, _anchoMaxPildora).
@@ -11935,13 +11966,28 @@ function _disenoEtiqueta(E: any, pageW: number, pageH: number): PrimEtq[] {
     const val = _valorPildora(r, r.campo === 'pvpr' ? d.pvpr : d.pvl, d.pvpr_sage, d.pvl);
     if (val == null) continue;
     tapaR();
-    const txt = (r.sin_rotulo ? '' : r.campo === 'pvpr' || r.rotulo_pvpr ? 'PVPR ' : 'PVL ') + eur(val);
+    let txt = (r.sin_rotulo ? '' : r.campo === 'pvpr' || r.rotulo_pvpr ? 'PVPR ' : 'PVL ') + eur(val);
     // No pasa de su hueco (ver _anchoMaxPildora) y toda su columna va al mismo tamaño.
     // v360 pegatina (en_forma): su propio tamaño, sin pasar del ancho de la pegatina.
     let fs = fsDe(r) * Math.min(1, factorColumna(r));
     if (forma && Number(r.tam_rel) > 0) {
       const f0 = pt(Number(r.tam_rel) * 0.78);
       fs = f0 * Math.min(1, X(w) * 0.92 / (_anchoTextoEtq(txt, f0, true) + f0 * 0.9));
+    }
+    // v390 SUELO LEGIBLE: nunca por debajo de PILDORA_MIN. Se agranda hasta lo siguiente impreso
+    // (_huecoPildora); si no cabe, sin rótulo; y solo si tampoco, se encoge. Igual en el visor.
+    const huecoRel = _huecoPildora(r, vecinos);
+    const piso = Math.min(pt(PILDORA_MIN), Y(_techoPildora(r, vecinos, huecoRel)) * 0.92 / 1.31);
+    if (!forma && fs < piso) {
+      fs = piso;
+      // Primero sin salirse de su sitio normal (1,4 veces): si no cabe, fuera el rótulo; solo
+      // entonces se alarga hasta lo siguiente impreso (no tapar textos de al lado sin necesidad).
+      const normal = X(_anchoMaxPildora(r, vecinos));
+      if (_anchoTextoEtq(txt, fs, true) + fs * 0.9 > normal) txt = eur(val);
+      const hueco = Math.max(normal, X(huecoRel));
+      if (_anchoTextoEtq(txt, fs, true) + fs * 0.9 > hueco) txt = eur(val);
+      const pwN = _anchoTextoEtq(txt, fs, true) + fs * 0.9;
+      if (pwN > hueco) fs = fs * hueco / pwN;
     }
     const pw = _anchoTextoEtq(txt, fs, true) + fs * 0.9, ph = fs * 1.31;
     const px = forma ? X(x) + Math.max(0, (X(w) - pw) / 2) : X(x), py = Y(y) + Y(h) / 2 - ph / 2, o = fs * 0.08;
