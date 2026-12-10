@@ -4,7 +4,7 @@
 // Versión visible de la app. IMPORTANTE: subirla a la vez que CACHE_VERSION en
 // sw.js (app.js y sw.js se cachean juntos en el shell del SW, así que esta
 // constante refleja la versión REALMENTE cargada, no la última del servidor).
-const APP_VERSION = 'v395 · 10 dic 2026';
+const APP_VERSION = 'v396 · 10 dic 2026';
 const API = '';
 
 // ============================================================================
@@ -19298,6 +19298,20 @@ function onZonaMouseDown(e, zona) {
   _dragZona.origY = zona.y;
   _dragZona.origW = zona.ancho;
   _dragZona.origH = zona.alto;
+  // v396 TÁCTIL (Fernando, 10-dic: «los cuadros no los puedo arrastrar» en la tablet).
+  // Arriba se repintan las zonas (renderZonasEnCapa) y el elemento que está bajo el dedo
+  // se BORRA del documento. Con el dedo, el navegador sigue mandando touchmove/touchend a
+  // ese elemento ya suelto, que no llega a document: el arrastre nunca se movía.
+  // Se escucha en el propio elemento tocado. (Con ratón no pasaba: mousemove va a lo que
+  // hay debajo del cursor.)
+  if (e.touches && e.target && e.target.addEventListener) {
+    const t = e.target;
+    const mover = (ev) => onDragMove(ev);
+    const soltar = () => { t.removeEventListener('touchmove', mover); t.removeEventListener('touchend', soltar); t.removeEventListener('touchcancel', soltar); if (!t.isConnected) onDragUp(); };
+    t.addEventListener('touchmove', mover, { passive: false });
+    t.addEventListener('touchend', soltar);
+    t.addEventListener('touchcancel', soltar);
+  }
 }
 
 function getPuntoEvento(e) {
@@ -19316,6 +19330,7 @@ function onDragMove(e) {
   const zona = _zonasEditor.zonas.find(z => z.id === _dragZona.zonaId);
   if (!zona) return;
   e.preventDefault();
+  if ((e.touches && e.touches.length > 1) || _zonasEditor.gesto2) return;   // v396 dos dedos = ampliar, no mover
   const p = getPuntoEvento(e);
   const dx = p.x - _dragZona.inicioX;
   const dy = p.y - _dragZona.inicioY;
@@ -19355,6 +19370,14 @@ async function onDragUp() {
   _dragZona.activo = false;
   const zona = _zonasEditor.zonas.find(z => z.id === zonaId);
   if (!zona) return;
+  // v396: si entró el segundo dedo a mitad, la zona vuelve a su sitio y no se guarda
+  if (_zonasEditor.gesto2) {
+    zona.x = _dragZona.origX; zona.y = _dragZona.origY; zona.ancho = _dragZona.origW; zona.alto = _dragZona.origH;
+    renderZonasEnCapa(); return;
+  }
+  const movida = Math.abs(zona.x - _dragZona.origX) > 0.01 || Math.abs(zona.y - _dragZona.origY) > 0.01 ||
+                 Math.abs(zona.ancho - _dragZona.origW) > 0.01 || Math.abs(zona.alto - _dragZona.origH) > 0.01;
+  if (!movida) return;   // un simple toque para seleccionar no guarda nada
   // Si es propuesta IA (id string), no persistir todavía
   const esPropuestaIA = typeof zona.id === 'string' && zona.id.startsWith('ia-');
   if (esPropuestaIA) return;
