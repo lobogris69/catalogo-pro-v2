@@ -4,7 +4,7 @@
 // Versión visible de la app. IMPORTANTE: subirla a la vez que CACHE_VERSION en
 // sw.js (app.js y sw.js se cachean juntos en el shell del SW, así que esta
 // constante refleja la versión REALMENTE cargada, no la última del servidor).
-const APP_VERSION = 'v394 · 10 dic 2026';
+const APP_VERSION = 'v395 · 10 dic 2026';
 const API = '';
 
 // ============================================================================
@@ -376,7 +376,20 @@ function logout() {
 }
 
 // ===== RENDER PRINCIPAL =====
+// v395 (Fernando, 10-dic, Galaxy Tab S10 FE+): un pellizco sin querer dejaba la PÁGINA ENTERA
+// ampliada al 145 % y desplazada («se me va por los laterales»), y Chrome lo recordaba al recargar.
+// Al admin se le bloquea el zoom de página: la lámina (visor) y el editor tienen su propio zoom.
+// Los comerciales siguen pudiendo ampliar la página como siempre.
+function _zoomPaginaSegunRol() {
+  const m = document.querySelector('meta[name=viewport]');
+  if (!m) return;
+  const admin = user && user.role === 'admin';
+  const c = admin ? 'width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no'
+                  : 'width=device-width, initial-scale=1.0, user-scalable=yes';
+  if (m.content !== c) m.content = c;
+}
 function render() {
+  _zoomPaginaSegunRol();
   if (!token || !user) {
     renderLogin();
   } else {
