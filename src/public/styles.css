@@ -1087,7 +1087,11 @@ html {
   color: var(--gris-texto);
 }
 
+/* v393 Girar la lámina 180° para que la lea el comercial con el cliente enfrente. */
+.visor-imagen-contenedor.visor-girada { transform: rotate(180deg); }
+.visor-girar-btn.activo, .fs-btn-girar.activo { background: #cc007a !important; color: #fff !important; }
 .visor-imagen-contenedor {
+  transition: transform .35s ease;
   width: 100%;
   max-width: 720px;
   background: var(--surface);

@@ -4,7 +4,7 @@
 // Versión visible de la app. IMPORTANTE: subirla a la vez que CACHE_VERSION en
 // sw.js (app.js y sw.js se cachean juntos en el shell del SW, así que esta
 // constante refleja la versión REALMENTE cargada, no la última del servidor).
-const APP_VERSION = 'v392 · 10 dic 2026';
+const APP_VERSION = 'v393 · 10 dic 2026';
 const API = '';
 
 // ============================================================================
@@ -4488,6 +4488,7 @@ function pintarPresentacion(visibles) {
           <span class="visor-contador-total">/ ${visibles.length}</span>
         </div>
         <button class="visor-nav-btn" ${nextDisabled} onclick="visorSiguiente()" aria-label="Siguiente"><span class="visor-nav-txt">Siguiente </span>▶</button>
+        <button class="visor-nav-btn visor-girar-btn${_visorGiradaAhora() ? ' activo' : ''}" id="btn-girar-lamina" onclick="girarLamina()" title="Girar la lámina para leerla tú (con el cliente enfrente). Otro toque, o pasar de lámina, la devuelve.">🔄<span class="visor-nav-txt"> Girar</span></button>
         <button class="visor-fullscreen-btn" onclick="entrarPantallaCompleta()" title="Modo pantalla completa">⛶<span class="visor-fullscreen-btn-texto"> Pantalla completa</span></button>
       </div>
 
@@ -4499,7 +4500,7 @@ function pintarPresentacion(visibles) {
         ${ayuda('Catálogo paralelo: enseña esta lámina con la etiqueta nueva, sacada de Sage, de la tarifa del laboratorio y de la ficha de bonificaciones. Solo la ves tú. Revisa lámina a lámina y marca «Revisada». Cuando esté todo bien, se activa el catálogo y la verán los comerciales.', 'izq')}` : ''}
       </div>
 
-      <div class="visor-imagen-contenedor" id="visor-img-contenedor">
+      <div class="visor-imagen-contenedor${_visorGiradaAhora() ? ' visor-girada' : ''}" id="visor-img-contenedor" data-sheet-id="${sheet.id}">
         <div class="visor-imagen-zoom" id="visor-img-zoom" style="transform: translate(${appState.visorPanX||0}px, ${appState.visorPanY||0}px) scale(${appState.visorZoom})">
           <div class="visor-imagen-wrapper" id="visor-imagen-wrapper" data-sheet-id="${sheet.id}">
             <img src="${escape(srcLaminaVisor(sheet))}" data-original="${escape(vurl(sheet.imagen_path, sheet))}" class="visor-imagen" id="visor-imagen" alt="${escape(sheet.titulo || '')}" draggable="false" onload="_proporcionLamina(this);pintarRecuadrosPrecio();pintarEtiquetaNueva()" onerror="_laminaSinVista(this)">
@@ -4776,6 +4777,30 @@ function cambiarVisorModo(modo) {
   pintarVisor();
 }
 
+// v393 GIRAR LA LÁMINA 180° (Fernando, 10-dic): con el cliente enfrente, el comercial la gira
+// para leer un C.N. y la vuelve a dejar. Va con la lámina: al pasar a otra, vuelve sola a su sitio
+// (y se mantiene si solo se hace zoom, que repinta el visor).
+let _giradaSheetId = null;
+function _visorGiradaAhora() {
+  const vis = typeof _visorVisibles === 'function' ? _visorVisibles() : [];
+  const s = vis[appState.visorIndice || 0];
+  if (_giradaSheetId != null && !(s && Number(s.id) === _giradaSheetId)) _giradaSheetId = null;   // se pasó a otra: olvidar
+  return _giradaSheetId != null;
+}
+function girarLamina() {
+  const vis = _visorVisibles();
+  const s = vis[appState.visorIndice || 0];
+  if (!s) return;
+  _giradaSheetId = _visorGiradaAhora() ? null : Number(s.id);
+  const on = _giradaSheetId != null;
+  const c = document.getElementById('visor-img-contenedor');
+  if (c) c.classList.toggle('visor-girada', on);
+  const b = document.getElementById('btn-girar-lamina');
+  if (b) b.classList.toggle('activo', on);
+  const f = document.getElementById('fs-btn-girar');
+  if (f) f.classList.toggle('activo', on);
+}
+
 function visorAnterior() {
   if (appState.visorIndice > 0) {
     appState.visorIndice--;
@@ -4943,8 +4968,9 @@ function engancharGestosPresentacion() {
     } else if (e.touches.length === 1 && panActivo && touchStartX !== null) {
       // PAN con 1 dedo (solo si hay zoom)
       e.preventDefault();
-      const dx = e.touches[0].clientX - touchStartX;
-      const dy = e.touches[0].clientY - touchStartY;
+      const g = _visorGiradaAhora() ? -1 : 1;   // v393 girada: el dedo arrastra en el mismo sentido
+      const dx = (e.touches[0].clientX - touchStartX) * g;
+      const dy = (e.touches[0].clientY - touchStartY) * g;
       appState.visorPanX = panInicioX + dx;
       appState.visorPanY = panInicioY + dy;
       limitarPan();
@@ -5003,8 +5029,9 @@ function engancharGestosPresentacion() {
 
   $cont.addEventListener('mousemove', (e) => {
     if (mouseDragActivo) {
-      const dx = e.clientX - mouseStartX;
-      const dy = e.clientY - mouseStartY;
+      const g = _visorGiradaAhora() ? -1 : 1;
+      const dx = (e.clientX - mouseStartX) * g;
+      const dy = (e.clientY - mouseStartY) * g;
       appState.visorPanX = mousePanInicioX + dx;
       appState.visorPanY = mousePanInicioY + dy;
       limitarPan();
@@ -5074,6 +5101,8 @@ function engancharGestosPresentacion() {
   // Zonas clicables: en visita se pintan todas (producto/familia/comisión). Los ENLACES
   // a otros catálogos se pintan SIEMPRE (también al previsualizar): son navegación pura.
   // v392 La etiqueta se pide YA, a la vez que las zonas (antes, después: un viaje más de espera).
+  const _fsG = document.getElementById('fs-btn-girar');   // v393 el botón de pantalla completa, al día
+  if (_fsG) _fsG.classList.toggle('activo', _visorGiradaAhora());
   const _wEtq = document.getElementById('visor-imagen-wrapper');
   if (_wEtq && navigator.onLine) cargarEtiquetaNueva(Number(_wEtq.dataset.sheetId), true);
   cargarZonasComercial();
@@ -6901,8 +6930,9 @@ function engancharLongPressParaPin() {
   // Helper: calcular pos_x/pos_y relativos al wrapper (0-1)
   function getRelPos(clientX, clientY) {
     const rect = $wrapper.getBoundingClientRect();
-    const x = (clientX - rect.left) / rect.width;
-    const y = (clientY - rect.top) / rect.height;
+    let x = (clientX - rect.left) / rect.width;
+    let y = (clientY - rect.top) / rect.height;
+    if (_visorGiradaAhora()) { x = 1 - x; y = 1 - y; }   // v393 lámina girada: el punto, en la lámina de verdad
     return { x: Math.max(0, Math.min(1, x)), y: Math.max(0, Math.min(1, y)) };
   }
 
@@ -7071,6 +7101,7 @@ function entrarPantallaCompleta() {
     <button class="fs-btn fs-btn-salir" onclick="salirPantallaCompleta()" title="Salir (ESC)" style="position:fixed;top:16px;right:16px">×</button>
     <button class="fs-btn fs-btn-anterior" onclick="visorAnterior()" title="Anterior" style="position:fixed;top:50%;left:16px;transform:translateY(-50%)">◀</button>
     <button class="fs-btn fs-btn-siguiente" onclick="visorSiguiente()" title="Siguiente" style="position:fixed;top:50%;right:16px;transform:translateY(-50%)">▶</button>
+    <button class="fs-btn fs-btn-girar${_visorGiradaAhora() ? ' activo' : ''}" id="fs-btn-girar" onclick="girarLamina()" title="Girar la lámina (otro toque la devuelve)" style="position:fixed;bottom:16px;left:50%;transform:translateX(-50%)">🔄</button>
   `;
   // Si estamos dentro de un enlace entre catálogos, añadir el botón "↩ Volver" al overlay
   // (en ⛶ la cabecera y la barra flotante no se ven).
