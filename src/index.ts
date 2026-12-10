@@ -1535,6 +1535,26 @@ async function initDB(): Promise<void> {
       -- v371 la píldora PVPR pinta SIEMPRE su valor_impreso, aunque Sage tenga uno mayor (precio de
       --   campaña de la lámina: Exdol Cold 8,50 €, lámina 165, decisión de Fernando 9-dic).
       ALTER TABLE lamina_recuadro ADD COLUMN IF NOT EXISTS manda_impreso BOOLEAN NOT NULL DEFAULT FALSE;
+      -- v389 pastilla puesta sola porque su artículo acaba de entrar en Sage: el comercial no la
+      --   ve hasta que el admin la aprueba (la lámina se sigue viendo como antes).
+      ALTER TABLE lamina_recuadro ADD COLUMN IF NOT EXISTS pendiente_nuevo BOOLEAN NOT NULL DEFAULT FALSE;
+      -- v389 INVENTARIO de lo impreso: cada artículo que la IA lee en una lámina (C.N., ref, nombre,
+      --   sitio). Los que aún no están en Sage esperan aquí: cuando entran, se les pone la pastilla.
+      CREATE TABLE IF NOT EXISTS lamina_impreso (
+        id SERIAL PRIMARY KEY,
+        sheet_id INTEGER NOT NULL REFERENCES sheets(id) ON DELETE CASCADE,
+        zone_id INTEGER REFERENCES sheet_zones(id) ON DELETE SET NULL,
+        cn VARCHAR(20), cn6 VARCHAR(6), ref VARCHAR(40), nombre VARCHAR(200),
+        x REAL, y REAL, ancho REAL, alto REAL,
+        pvl_impreso DECIMAL(10,2), pvpr_impreso DECIMAL(10,2),
+        product_id INTEGER REFERENCES products(id) ON DELETE SET NULL,
+        estado VARCHAR(16) NOT NULL DEFAULT 'falta',   -- falta | enlazado | nuevo
+        nota VARCHAR(300),
+        leido_at TIMESTAMP DEFAULT NOW(),
+        enlazado_at TIMESTAMP
+      );
+      CREATE INDEX IF NOT EXISTS idx_impreso_sheet ON lamina_impreso(sheet_id);
+      CREATE INDEX IF NOT EXISTS idx_impreso_cn6 ON lamina_impreso(cn6);
 
       -- ===== F4 precios dinamicos: OFERTAS / CAMPANAS (ventana inicio-fin) =====
       -- La empresa define ofertas EN LA APP (no vienen de Sage). A diferencia del precio
@@ -6548,6 +6568,19 @@ function _cajaPorTinta(m: { data: Buffer; W: number; H: number }, cx: number, cy
   for (let i = x - 1; i >= 0; i--) { if (tinta(i, ya, yb)) { x0 = i; blanco = 0; } else if (++blanco >= hueco) break; }
   blanco = 0;
   for (let i = x + 1; i < W; i++) { if (tinta(i, ya, yb)) { x1 = i; blanco = 0; } else if (++blanco >= hueco) break; }
+  // v389 «4,60 €» con el euro separado por un espacio ancho (lámina 10 de Lomhifar): si justo a la
+  // derecha (≤ 1 % del ancho) hay un bloque ESTRECHO (≤ 1,6 %, el «€»), es del precio y se suma.
+  // Una píldora de oferta o la columna de al lado son más anchas o están más lejos: no se suman.
+  {
+    let ini = -1;
+    for (let i = x1 + 1; i <= Math.min(W - 1, x1 + Math.round(0.01 * W)); i++) if (tinta(i, ya, yb)) { ini = i; break; }
+    if (ini > 0) {
+      let fin = ini; blanco = 0;
+      for (let i = ini + 1; i < W; i++) { if (tinta(i, ya, yb)) { fin = i; blanco = 0; } else if (++blanco >= hueco) break; }
+      const an = fin - ini + 1;   // una raya de tabla (1-3 px) no es un «€»
+      if (an <= Math.round(0.016 * W) && an >= Math.max(4, Math.round(0.004 * W))) x1 = fin;
+    }
+  }
   // Alto: filas con tinta dentro de esas columnas, hacia arriba y abajo desde el centro.
   const filaTinta = (y: number) => { for (let i = x0; i <= x1; i++) if (Math.abs(px(i, y) - fondo) > 60) return true; return false; };
   const huecoY = Math.max(2, Math.round(0.002 * H));
@@ -6612,6 +6645,7 @@ async function prepararEtiquetaAuto(sheetId: number): Promise<void> {
   if (!zYa.rows[0].n) {
     const zonas = await detectarZonasIA(abs);
     if (zonas === null) throw new Error('la IA no respondió al buscar los artículos: ' + (ultimoErrorIA() || ''));
+    await pool.query(`DELETE FROM lamina_impreso WHERE sheet_id = $1`, [sheetId]);
     let orden = 0;
     for (const z of zonas) {
       // v381 El C.N. leído puede traer dos cifras cambiadas de sitio (prueba v380: 198935.4 por
@@ -6635,9 +6669,11 @@ async function prepararEtiquetaAuto(sheetId: number): Promise<void> {
       if (!pid && !fam) pid = await _articuloDesdeTarifa(null, z.codigo_fabricante, 'Lámina nueva: ' + String(s.rows[0].catalogo || ''));
       const etiqueta = z.descripcion || z.codigo_fabricante || z.codigo_nacional || null;
       if (!pid && !fam) dudas.push(`Artículo sin identificar: «${String(etiqueta || 'sin nombre').substring(0, 60)}»${z.codigo_nacional ? ' (CN ' + z.codigo_nacional + ')' : ''}`);
-      await pool.query(
+      const zIns = await pool.query(
         `INSERT INTO sheet_zones (sheet_id, product_id, x, y, ancho, alto, etiqueta, orden, familia_ref)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`, [sheetId, pid, z.x, z.y, z.width, z.height, etiqueta, orden++, fam]);
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`, [sheetId, pid, z.x, z.y, z.width, z.height, etiqueta, orden++, fam]);
+      // v389 Queda apuntado en el inventario: si el artículo entra en Sage más tarde, se le pone la pastilla.
+      if (!fam) await _apuntarImpreso(sheetId, zIns.rows[0].id, z, pid).catch(() => {});
     }
     await pool.query('UPDATE sheets SET zones_ia_at = NOW() WHERE id = $1', [sheetId]);
   }
@@ -6663,11 +6699,12 @@ async function prepararEtiquetaAuto(sheetId: number): Promise<void> {
 
 // Rotulo segun la oferta (ver memoria catalogpro-vcs-repaso-9dic): N+N -> solo PVPR; normal ->
 // PVL arriba y PVPR azul debajo. Solo toca recuadros de origen 'ia' (lo manual no se pisa).
-async function _aplicarRotulosAuto(sheetId: number, abs: string, dudas: string[]): Promise<void> {
+async function _aplicarRotulosAuto(sheetId: number, abs: string, dudas: string[], soloZonas: number[] | null = null): Promise<void> {
   const todos = (await pool.query(
     `SELECT id, zone_id, product_id, campo, origen, x::float x, y::float y, ancho::float ancho, alto::float alto, tam_rel, divisor, valor_impreso
        FROM lamina_recuadro WHERE sheet_id = $1 AND activo ORDER BY y, x`, [sheetId])).rows;
-  const ia = todos.filter((r: any) => r.origen === 'ia' && (r.campo === 'pvf' || r.campo === 'pvpr') && r.product_id);
+  const ia = todos.filter((r: any) => r.origen === 'ia' && (r.campo === 'pvf' || r.campo === 'pvpr') && r.product_id
+    && (!soloZonas || soloZonas.includes(Number(r.zone_id))));
   if (!ia.length) return;
   const D = await datosEtiquetaNueva(Array.from(new Set(ia.map((r: any) => Number(r.product_id)))));
   const esNN = (t: any) => { const m = String(t || '').match(/(\d+)\s*\+\s*(\d+)/); return !!(m && m[1] === m[2]); };
@@ -6729,9 +6766,9 @@ async function _aplicarRotulosAuto(sheetId: number, abs: string, dudas: string[]
     if (!ok) { dudas.push(`Sin hueco para el PVPR azul de ${nombre}: colocarlo a mano`); continue; }
     ocupado.push({ x0: ok.x - 0.1, y0: ok.y, x1: ok.x + w + 0.1, y1: ok.y + h });
     await pool.query(
-      `INSERT INTO lamina_recuadro (sheet_id, zone_id, product_id, campo, x, y, ancho, alto, tam_rel, color_fondo, color_pildora, divisor, manda_impreso, activo, origen, nota)
-       VALUES ($1,$2,$3,'pvpr',$4,$5,$6,$7,$8,'none',$9,$10,FALSE,TRUE,'ia','Auto: PVPR bajo el PVL (oferta normal)')`,
-      [sheetId, r.zone_id, r.product_id, +ok.x.toFixed(3), +ok.y.toFixed(3), +w.toFixed(3), +h.toFixed(3), r.tam_rel, AZUL_PVPR, r.divisor]);
+      `INSERT INTO lamina_recuadro (sheet_id, zone_id, product_id, campo, x, y, ancho, alto, tam_rel, color_fondo, color_pildora, divisor, manda_impreso, activo, origen, nota, pendiente_nuevo)
+       VALUES ($1,$2,$3,'pvpr',$4,$5,$6,$7,$8,'none',$9,$10,FALSE,TRUE,'ia','Auto: PVPR bajo el PVL (oferta normal)',$11)`,
+      [sheetId, r.zone_id, r.product_id, +ok.x.toFixed(3), +ok.y.toFixed(3), +w.toFixed(3), +h.toFixed(3), r.tam_rel, AZUL_PVPR, r.divisor, !!soloZonas]);
   }
 }
 
@@ -6739,10 +6776,13 @@ async function _aplicarRotulosAuto(sheetId: number, abs: string, dudas: string[]
 app.get('/api/etiqueta-auto/por-revisar', verifyToken, requireRealAdmin, async (_req: AuthRequest, res: Response) => {
   try {
     const r = await pool.query(
-      `SELECT s.id, s.titulo, s.orden, s.numero_fijo, s.catalog_id, c.name AS catalogo, s.etiqueta_auto_at, s.etiqueta_auto_estado, s.etiqueta_auto_nota
+      `SELECT s.id, s.titulo, s.orden, s.numero_fijo, s.catalog_id, c.name AS catalogo, s.etiqueta_auto_at, s.etiqueta_auto_estado, s.etiqueta_auto_nota,
+              (SELECT count(*) FROM lamina_recuadro r WHERE r.sheet_id = s.id AND r.activo AND r.pendiente_nuevo)::int AS pastillas_nuevas
          FROM sheets s JOIN catalogs c ON c.id = s.catalog_id
-        WHERE s.etiqueta_auto_at IS NOT NULL AND s.etiqueta_revisada_at IS NULL AND s.retirada_at IS NULL AND c.especial IS NULL
-        ORDER BY s.etiqueta_auto_at DESC LIMIT 200`);
+        WHERE ((s.etiqueta_auto_at IS NOT NULL AND s.etiqueta_revisada_at IS NULL)
+               OR EXISTS (SELECT 1 FROM lamina_recuadro r WHERE r.sheet_id = s.id AND r.activo AND r.pendiente_nuevo))
+          AND s.retirada_at IS NULL AND c.especial IS NULL
+        ORDER BY COALESCE(s.etiqueta_auto_at, NOW()) DESC LIMIT 200`);
     res.json({ success: true, laminas: r.rows.map((x: any) => ({ ...x, dudas: x.etiqueta_auto_nota ? JSON.parse(x.etiqueta_auto_nota) : [] })) });
   } catch (e) { res.status(500).json({ success: false, error: (e as Error).message }); }
 });
@@ -6753,6 +6793,267 @@ app.post('/api/sheets/:id/etiqueta-auto', verifyToken, requireRealAdmin, async (
     const ok = await encolarEtiquetaAuto(Number(req.params.id), true);
     if (!ok) { res.status(400).json({ success: false, error: 'Esta lámina no es de un catálogo maestro con la etiqueta nueva en prueba o activa' }); return; }
     res.json({ success: true, estado: 'pendiente' });
+  } catch (e) { res.status(500).json({ success: false, error: (e as Error).message }); }
+});
+
+// ============================================================================
+// v389 (Fernando, 10-dic-2026) ARTÍCULO NUEVO EN SAGE → SU PASTILLA EN LA LÁMINA
+// «Si mañana se vende bálsamo oriental y se añade a la base de datos, que se le pueda poner la
+// píldora también, tal como tiene la loción antipiojos» (lámina 10 del catálogo Lomhifar).
+//   1) INVENTARIO (lamina_impreso): la IA lee cada lámina y apunta lo impreso (C.N., ref, nombre,
+//      sitio y zona). Lo que no está en Sage queda en 'falta'. Las láminas nuevas se apuntan solas.
+//   2) DETECCIÓN: tras cada sincronización de Sage se cruzan los 'falta' con los artículos (C.N.,
+//      ref o línea de tarifa ya cruzada, y el nombre tiene que parecerse).
+//   3) PASTILLA: se pone SOLO la de ese artículo (caja por tinta, tamaño/color de las de la
+//      lámina), pendiente_nuevo: el comercial no la ve hasta que el admin la aprueba. Telegram.
+// ============================================================================
+
+// ¿Qué artículo es lo impreso? Sin crear provisionales: solo artículos que ya existen.
+async function _resolverImpreso(cn: string | null, ref: string | null, nombre: string | null): Promise<number | null> {
+  const d = String(cn || '').replace(/\D/g, '');
+  const r = String(ref || '').replace(/[.\s\-\/]/g, '');
+  if (d.length < 6 && r.length < 3) return null;
+  // 1) Línea de tarifa ya cruzada con su artículo (el cruce ya comprobó el nombre).
+  const t = await _articuloDesdeTarifa(d.length >= 6 ? d : null, r.length >= 3 ? r : null, 'inventario', true);
+  if (t) return t;
+  // 2) Sage por C.N. o referencia; el nombre tiene que parecerse a lo leído.
+  const p = await buscarProductoDeZona(d.length >= 6 ? d : null, r.length >= 3 ? r : null, null);
+  if (p && await _nombreCuadraConLeido(p, nombre)) return p;
+  // 3) C.N. leído con cifras cambiadas de sitio: un solo artículo y 2 palabras de nombre en común.
+  const vs = _cnVariantesVecinas(d);
+  const pd = _palabras(String(nombre || ''));
+  if (vs.length && pd.size >= 2) {
+    const c = (await pool.query(
+      `SELECT id, nombre FROM products WHERE codigo = ANY($1::text[]) OR codigo_alt_1 = ANY($1::text[]) OR codigo_alt_2 = ANY($1::text[])`, [vs])).rows
+      .filter((x: any) => { let n = 0; _palabras(x.nombre).forEach(w => { if (pd.has(w)) n++; }); return n >= 2; });
+    const ids = Array.from(new Set(c.map((x: any) => Number(x.id))));
+    if (ids.length === 1) return ids[0];
+  }
+  return null;
+}
+
+async function _apuntarImpreso(sheetId: number, zoneId: number | null, z: any, productId: number | null): Promise<void> {
+  const d = String(z.codigo_nacional || '').replace(/\D/g, '');
+  const num = (v: any) => (v == null || !(Number(v) > 0)) ? null : Number(v);
+  await pool.query(
+    `INSERT INTO lamina_impreso (sheet_id, zone_id, cn, cn6, ref, nombre, x, y, ancho, alto, pvl_impreso, pvpr_impreso, product_id, estado, enlazado_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
+    [sheetId, zoneId, z.codigo_nacional ? String(z.codigo_nacional).slice(0, 20) : null, d.length >= 6 ? d.slice(0, 6) : null,
+     z.codigo_fabricante ? String(z.codigo_fabricante).slice(0, 40) : null, z.descripcion ? String(z.descripcion).slice(0, 200) : null,
+     z.x, z.y, z.width, z.height, num(z.pvl), num(z.pvpr), productId, productId ? 'enlazado' : 'falta', productId ? new Date() : null]);
+}
+
+// Lee con la IA lo impreso en una lámina y lo apunta (sustituye lo apuntado antes).
+async function inventariarLamina(sheetId: number): Promise<{ impresos: number; enlazados: number; falta: number }> {
+  const s = (await pool.query(`SELECT imagen_path FROM sheets WHERE id = $1`, [sheetId])).rows[0];
+  if (!s) throw new Error('lámina no encontrada');
+  const abs = resolverRutaImagen(s.imagen_path, UPLOADS_DIR);
+  if (!abs || !fs.existsSync(abs)) throw new Error('la imagen no está en disco');
+  const leidas = await detectarZonasIA(abs);
+  if (leidas === null) throw new Error('la IA no respondió: ' + (ultimoErrorIA() || ''));
+  const zonas = (await pool.query(
+    `SELECT id, product_id, x::float x, y::float y, ancho::float ancho, alto::float alto FROM sheet_zones WHERE sheet_id = $1`, [sheetId])).rows;
+  const usadas = new Set<number>();
+  await pool.query(`DELETE FROM lamina_impreso WHERE sheet_id = $1`, [sheetId]);
+  let enlazados = 0, falta = 0;
+  for (const z of leidas) {
+    // Zona de la lámina que más se solapa con lo leído (sobre el área de la menor de las dos).
+    let mejor: any = null, mejorA = 0;
+    for (const q of zonas) {
+      if (usadas.has(q.id)) continue;
+      const ix = Math.max(0, Math.min(z.x + z.width, q.x + q.ancho) - Math.max(z.x, q.x));
+      const iy = Math.max(0, Math.min(z.y + z.height, q.y + q.alto) - Math.max(z.y, q.y));
+      const a = (ix * iy) / Math.max(0.01, Math.min(z.width * z.height, q.ancho * q.alto));
+      if (a > mejorA) { mejorA = a; mejor = q; }
+    }
+    if (mejorA < 0.25) mejor = null; else usadas.add(mejor.id);
+    let pid: number | null = mejor && mejor.product_id ? Number(mejor.product_id) : null;
+    if (!pid) pid = await _resolverImpreso(z.codigo_nacional, z.codigo_fabricante, z.descripcion);
+    await _apuntarImpreso(sheetId, mejor ? mejor.id : null, z, pid);
+    if (pid) enlazados++; else falta++;
+  }
+  return { impresos: leidas.length, enlazados, falta };
+}
+
+// Pone la pastilla de los artículos recién enlazados de UNA lámina (items = filas de lamina_impreso).
+async function ponerPastillasImpresos(sheetId: number, items: any[]): Promise<any> {
+  const info = (await pool.query(
+    `SELECT s.numero_fijo, s.orden, s.titulo, s.imagen_path, c.name AS catalogo FROM sheets s JOIN catalogs c ON c.id = s.catalog_id WHERE s.id = $1`, [sheetId])).rows[0];
+  const dudas: string[] = [];
+  const zonasIds: number[] = [];
+  const nombres = new Map<number, string>();
+  for (const i of items) {
+    const p = (await pool.query(`SELECT codigo, nombre FROM products WHERE id = $1`, [i.product_id])).rows[0];
+    nombres.set(Number(i.product_id), `${p?.nombre || i.nombre} (${p?.codigo || ''})`);
+    let zid: number | null = i.zone_id ? Number(i.zone_id) : null;
+    if (zid) {
+      const z = (await pool.query(`SELECT product_id FROM sheet_zones WHERE id = $1`, [zid])).rows[0];
+      if (!z) zid = null;
+      else if (z.product_id && Number(z.product_id) !== Number(i.product_id)) {
+        dudas.push(`La zona de «${i.nombre}» ya era de otro artículo: no se toca, ponerla a mano`); continue;
+      } else await pool.query(`UPDATE sheet_zones SET product_id = $2, etiqueta = COALESCE(etiqueta, $3), updated_at = NOW() WHERE id = $1`, [zid, i.product_id, i.nombre]);
+    }
+    if (!zid && i.x != null) {
+      zid = (await pool.query(
+        `INSERT INTO sheet_zones (sheet_id, product_id, x, y, ancho, alto, etiqueta, orden)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,(SELECT COALESCE(MAX(orden),0)+1 FROM sheet_zones WHERE sheet_id = $1)) RETURNING id`,
+        [sheetId, i.product_id, i.x, i.y, i.ancho, i.alto, i.nombre])).rows[0].id;
+      await pool.query(`UPDATE lamina_impreso SET zone_id = $2 WHERE id = $1`, [i.id, zid]);
+    }
+    // Si ese artículo ya tiene pastilla en la lámina (puesta a mano), no se duplica.
+    const ya = await pool.query(`SELECT 1 FROM lamina_recuadro WHERE sheet_id = $1 AND product_id = $2 AND activo LIMIT 1`, [sheetId, i.product_id]);
+    if (zid && !ya.rows.length) zonasIds.push(zid);
+  }
+  let creados = 0;
+  if (zonasIds.length && await _laminaPideEtiquetaAuto(sheetId)) {
+    const pr = await detectarPreciosLamina(sheetId, true, zonasIds);
+    if (pr.error) dudas.push('La IA de precios falló: ' + pr.error);
+    else {
+      // Estilo: las pastillas ya puestas en la lámina mandan (tamaño, color, rótulo). Si no hay
+      // ninguna, la regla de las láminas nuevas (N+N solo PVPR; PVL + PVPR azul).
+      const modelo = (await pool.query(
+        `SELECT campo, tam_rel, color_pildora, sin_rotulo, rotulo_pvpr FROM lamina_recuadro
+          WHERE sheet_id = $1 AND activo AND NOT pendiente_nuevo AND campo IN ('pvf','pvpr') ORDER BY id`, [sheetId])).rows;
+      if (modelo.length) {
+        for (const campo of ['pvf', 'pvpr']) {
+          const m = modelo.find((r: any) => r.campo === campo) || modelo[0];
+          await pool.query(
+            `UPDATE lamina_recuadro SET tam_rel = $3, color_pildora = $4, sin_rotulo = $5, rotulo_pvpr = $6, updated_at = NOW()
+              WHERE sheet_id = $1 AND pendiente_nuevo AND campo = $2 AND zone_id = ANY($7::int[])`,
+            [sheetId, campo, m.tam_rel, m.color_pildora, m.sin_rotulo, m.rotulo_pvpr, zonasIds]);
+        }
+      } else {
+        const abs = resolverRutaImagen(info.imagen_path, UPLOADS_DIR);
+        if (abs) await _aplicarRotulosAuto(sheetId, abs, dudas, zonasIds);
+      }
+      creados = (await pool.query(`SELECT count(*)::int n FROM lamina_recuadro WHERE sheet_id = $1 AND activo AND pendiente_nuevo AND zone_id = ANY($2::int[])`, [sheetId, zonasIds])).rows[0].n;
+      if (pr.con_revisar) dudas.push(`${pr.con_revisar} precio(s) con poca seguridad de la IA`);
+    }
+  }
+  for (const i of items) {
+    const tiene = (await pool.query(`SELECT count(*)::int n FROM lamina_recuadro WHERE sheet_id = $1 AND product_id = $2 AND activo`, [sheetId, i.product_id])).rows[0].n;
+    if (!tiene) dudas.push(`Sin pastilla: ${nombres.get(Number(i.product_id))}: colocarla a mano`);
+    await pool.query(`UPDATE lamina_impreso SET nota = $2 WHERE id = $1`, [i.id, tiene ? `${tiene} pastilla(s) puesta(s) sola(s)` : 'enlazado, sin pastilla']);
+  }
+  return { sheet_id: sheetId, lamina: info.numero_fijo ?? info.orden, catalogo: info.catalogo, titulo: info.titulo,
+           articulos: Array.from(nombres.values()), creados, dudas };
+}
+
+// Cruza lo impreso que aún no estaba en Sage con los artículos de hoy. Lo llama cada sincronización.
+let _enlazandoImpresos = false;
+async function enlazarImpresosNuevos(avisar = true): Promise<any> {
+  if (_enlazandoImpresos) return { ocupado: true };
+  _enlazandoImpresos = true;
+  try {
+    const pend = (await pool.query(
+      `SELECT i.* FROM lamina_impreso i JOIN sheets s ON s.id = i.sheet_id AND s.retirada_at IS NULL
+        WHERE i.product_id IS NULL AND i.estado = 'falta' AND (i.cn6 IS NOT NULL OR i.ref IS NOT NULL) ORDER BY i.sheet_id, i.id`)).rows;
+    const porLam = new Map<number, any[]>();
+    for (const i of pend) {
+      const pid = await _resolverImpreso(i.cn, i.ref, i.nombre);
+      if (!pid) continue;
+      await pool.query(`UPDATE lamina_impreso SET product_id = $2, estado = 'nuevo', enlazado_at = NOW() WHERE id = $1`, [i.id, pid]);
+      i.product_id = pid;
+      if (!porLam.has(i.sheet_id)) porLam.set(i.sheet_id, []);
+      porLam.get(i.sheet_id)!.push(i);
+    }
+    const laminas: any[] = [];
+    for (const [sid, items] of porLam) {
+      try { laminas.push(await ponerPastillasImpresos(sid, items)); }
+      catch (e) { laminas.push({ sheet_id: sid, error: (e as Error).message, articulos: items.map((x: any) => x.nombre), creados: 0, dudas: [] }); }
+    }
+    if (avisar && laminas.length) {
+      const limpio = (s: any) => String(s || '').replace(/[*_`\[\]]/g, '');
+      const lineas = laminas.slice(0, 15).map((l: any) =>
+        `• ${l.articulos.map(limpio).join(', ')} → ${limpio(l.catalogo)}, lámina ${l.lamina}` +
+        (l.error ? ` ⚠️ error: ${limpio(l.error)}` : `: ${l.creados} pastilla(s)`) + (l.dudas && l.dudas.length ? ` · ${l.dudas.length} duda(s)` : ''));
+      await enviarTelegramUso(`🆕 *Artículos nuevos en Sage que ya estaban impresos*\n${lineas.join('\n')}\n\n` +
+        `Revísalas en el visor (📋 Nuevas por revisar): los comerciales no ven esas pastillas hasta que las apruebes.`);
+    }
+    return { revisados: pend.length, laminas };
+  } finally { _enlazandoImpresos = false; }
+}
+
+// Inventario en segundo plano (todas las láminas vivas de los catálogos con la etiqueta nueva).
+const _inventario = { activo: false, total: 0, hechas: 0, errores: [] as string[], inicio: null as Date | null, fin: null as Date | null };
+async function _correrInventario(ids: number[]): Promise<void> {
+  Object.assign(_inventario, { activo: true, total: ids.length, hechas: 0, errores: [], inicio: new Date(), fin: null });
+  try {
+    for (const id of ids) {
+      try { await inventariarLamina(id); } catch (e) { _inventario.errores.push(`lámina ${id}: ${(e as Error).message}`); }
+      _inventario.hechas++;
+    }
+  } finally { _inventario.activo = false; _inventario.fin = new Date(); }
+}
+app.post('/api/admin/inventario-impreso', verifyToken, requireRealAdmin, async (req: AuthRequest, res: Response) => {
+  try {
+    if (_inventario.activo) { res.status(409).json({ success: false, error: 'Ya hay un inventario en marcha', ..._inventario }); return; }
+    const b = req.body || {};
+    let ids: number[];
+    if (b.sheet_id) ids = [Number(b.sheet_id)];
+    else ids = (await pool.query(
+      `SELECT s.id FROM sheets s JOIN catalogs c ON c.id = s.catalog_id
+        WHERE s.retirada_at IS NULL AND s.imagen_path IS NOT NULL AND s.imagen_path NOT LIKE '/uploads/blank-%'
+          AND c.tipo <> 'express' AND c.especial IS NULL AND COALESCE(c.etiqueta_nueva,'no') IN ('prueba','activa')
+          ${b.catalog_id ? 'AND c.id = $1' : ''}
+          ${b.solo_nuevas ? 'AND NOT EXISTS (SELECT 1 FROM lamina_impreso i WHERE i.sheet_id = s.id)' : ''}
+        ORDER BY c.id, s.orden`, b.catalog_id ? [Number(b.catalog_id)] : [])).rows.map((x: any) => x.id);
+    if (ids.length === 1) { const r = await inventariarLamina(ids[0]); res.json({ success: true, sheet_id: ids[0], ...r }); return; }
+    void _correrInventario(ids);
+    res.json({ success: true, en_marcha: true, laminas: ids.length });
+  } catch (e) { res.status(500).json({ success: false, error: (e as Error).message }); }
+});
+// Estado del inventario y resumen de lo apuntado.
+app.get('/api/admin/inventario-impreso', verifyToken, requireRealAdmin, async (_req: AuthRequest, res: Response) => {
+  try {
+    const r = (await pool.query(
+      `SELECT count(*)::int impresos, count(DISTINCT sheet_id)::int laminas,
+              count(*) FILTER (WHERE estado = 'falta')::int falta,
+              count(*) FILTER (WHERE estado = 'enlazado')::int enlazados,
+              count(*) FILTER (WHERE estado = 'nuevo')::int nuevos FROM lamina_impreso`)).rows[0];
+    res.json({ success: true, inventario: _inventario, ...r });
+  } catch (e) { res.status(500).json({ success: false, error: (e as Error).message }); }
+});
+// Cruzar ya (sin esperar a la próxima sincronización de Sage).
+app.post('/api/admin/impresos/enlazar', verifyToken, requireRealAdmin, async (_req: AuthRequest, res: Response) => {
+  try { res.json({ success: true, ...(await enlazarImpresosNuevos()) }); }
+  catch (e) { res.status(500).json({ success: false, error: (e as Error).message }); }
+});
+// Lo que YA está en Sage, impreso en una lámina viva, y no tiene pastilla (ponerse al día).
+app.get('/api/admin/impresos/sin-pastilla', verifyToken, requireRealAdmin, async (_req: AuthRequest, res: Response) => {
+  try {
+    const r = await pool.query(
+      `SELECT i.id, i.sheet_id, s.numero_fijo AS lamina, s.titulo, c.name AS catalogo, i.nombre AS impreso, i.cn, p.codigo, p.nombre
+         FROM lamina_impreso i JOIN sheets s ON s.id = i.sheet_id AND s.retirada_at IS NULL AND NOT COALESCE(s.precios_excluida, FALSE)
+         JOIN catalogs c ON c.id = s.catalog_id JOIN products p ON p.id = i.product_id AND p.activo AND NOT COALESCE(p.es_baja, FALSE)
+        WHERE NOT EXISTS (SELECT 1 FROM lamina_recuadro r WHERE r.sheet_id = i.sheet_id AND r.product_id = i.product_id AND r.activo)
+          AND NOT EXISTS (SELECT 1 FROM lamina_etiqueta e WHERE e.sheet_id = i.sheet_id AND e.product_id = i.product_id AND e.activo)
+        ORDER BY c.name, s.orden, i.id`);
+    res.json({ success: true, total: r.rows.length, lista: r.rows });
+  } catch (e) { res.status(500).json({ success: false, error: (e as Error).message }); }
+});
+// Poner a mano la pastilla de uno de esa lista (mismo proceso que un artículo nuevo).
+app.post('/api/admin/impresos/:id/poner-pastilla', verifyToken, requireRealAdmin, async (req: AuthRequest, res: Response) => {
+  try {
+    const i = (await pool.query(`SELECT * FROM lamina_impreso WHERE id = $1 AND product_id IS NOT NULL`, [Number(req.params.id)])).rows[0];
+    if (!i) { res.status(404).json({ success: false, error: 'No encontrado o sin artículo' }); return; }
+    res.json({ success: true, ...(await ponerPastillasImpresos(Number(i.sheet_id), [i])) });
+  } catch (e) { res.status(500).json({ success: false, error: (e as Error).message }); }
+});
+// Aprobar (las ven los comerciales) o quitar las pastillas nuevas de una lámina.
+app.post('/api/sheets/:id/pastillas-nuevas', verifyToken, requireRealAdmin, async (req: AuthRequest, res: Response) => {
+  try {
+    const sid = Number(req.params.id);
+    const accion = String((req.body || {}).accion || '');
+    if (accion === 'aprobar') {
+      const r = await pool.query(`UPDATE lamina_recuadro SET pendiente_nuevo = FALSE, updated_at = NOW() WHERE sheet_id = $1 AND pendiente_nuevo RETURNING id`, [sid]);
+      await pool.query(`UPDATE lamina_impreso SET estado = 'enlazado' WHERE sheet_id = $1 AND estado = 'nuevo'`, [sid]);
+      res.json({ success: true, aprobadas: r.rowCount });
+    } else if (accion === 'quitar') {
+      const r = await pool.query(`DELETE FROM lamina_recuadro WHERE sheet_id = $1 AND pendiente_nuevo RETURNING id`, [sid]);
+      await pool.query(`UPDATE lamina_impreso SET estado = 'enlazado', nota = 'pastilla quitada por el admin' WHERE sheet_id = $1 AND estado = 'nuevo'`, [sid]);
+      res.json({ success: true, quitadas: r.rowCount });
+    } else res.status(400).json({ success: false, error: 'accion: aprobar | quitar' });
   } catch (e) { res.status(500).json({ success: false, error: (e as Error).message }); }
 });
 
@@ -9966,6 +10267,8 @@ app.post('/api/sync/sage/products', async (req: Request, res: Response) => {
     const duracion = Date.now() - t0;
     await registrarBatchSync('products', batchId, generatedAt, contadores, duracion, null);
     res.json({ success: true, ...contadores, duracion_ms: duracion });
+    // v389 ¿Ha entrado en Sage algo que ya estaba impreso en una lámina? Se le pone su pastilla.
+    setTimeout(() => { enlazarImpresosNuevos().catch((e) => console.warn('[impresos nuevos]', e.message)); }, 3000);
   } catch (e: any) {
     const duracion = Date.now() - t0;
     await registrarBatchSync('products', batchId, generatedAt, contadores, duracion, e.message);
@@ -11285,7 +11588,7 @@ app.get('/api/sheets/:sheetId/etiqueta-nueva', verifyToken, async (req: AuthRequ
     // v380 Lamina nueva preparada sola: el comercial no la ve hasta que el admin la revisa.
     const autoSinRevisar = !!s.etiqueta_auto_at && !s.etiqueta_revisada_at;
     if ((s.estado !== 'activa' || autoSinRevisar) && !esAdmin) { res.json({ success: true, estado: s.estado, visible: false }); return; }
-    const E = await _cargarEtiquetaLamina(sheetId);
+    const E = await _cargarEtiquetaLamina(sheetId, esAdmin);
     let dudas: string[] = [];
     try { dudas = s.etiqueta_auto_nota ? JSON.parse(s.etiqueta_auto_nota) : []; } catch { dudas = [String(s.etiqueta_auto_nota)]; }
     res.json({
@@ -11340,7 +11643,8 @@ function _valorPildoraSage(r: any, val: any, pvprSage?: any, pvl?: any): number 
 }
 
 // Posiciones y datos de la etiqueta de una lámina (lo comparten el visor y el PDF).
-async function _cargarEtiquetaLamina(sheetId: number): Promise<{ tam_pildora: number; pildoras: any[]; ofertas: any[]; bloques: any[]; zonas_baja: any[]; datos: Record<number, any>; tablas: any[]; excluida?: boolean }> {
+// v389 verPendientes: las pastillas puestas solas por un artículo nuevo de Sage solo las ve el admin.
+async function _cargarEtiquetaLamina(sheetId: number, verPendientes = false): Promise<{ tam_pildora: number; pildoras: any[]; ofertas: any[]; bloques: any[]; zonas_baja: any[]; datos: Record<number, any>; tablas: any[]; excluida?: boolean }> {
     // v362 (Fernando, 7-dic): la marca «no tocar precios» de la lámina manda también en la etiqueta
     // nueva: ni pastillas, ni bloques, ni tablas, ni velo de baja. Visor, PDF e imagen salen de aquí.
     const ex = await pool.query('SELECT precios_excluida FROM sheets WHERE id=$1', [sheetId]);
@@ -11348,8 +11652,8 @@ async function _cargarEtiquetaLamina(sheetId: number): Promise<{ tam_pildora: nu
       return { tam_pildora: 1.8, pildoras: [], ofertas: [], bloques: [], zonas_baja: [], datos: {}, tablas: [], excluida: true };
     }
     const todos = (await pool.query(
-      `SELECT id, product_id, campo, x, y, ancho, alto, tam_rel, color_fondo, en_forma, divisor, rotulo_pvpr, sin_rotulo, color_pildora, ancho_max, valor_impreso, manda_impreso FROM lamina_recuadro
-        WHERE sheet_id = $1 AND activo AND campo IN ('pvf','pvpr','oferta') ORDER BY id`, [sheetId])).rows;
+      `SELECT id, product_id, campo, x, y, ancho, alto, tam_rel, color_fondo, en_forma, divisor, rotulo_pvpr, sin_rotulo, color_pildora, ancho_max, valor_impreso, manda_impreso, pendiente_nuevo FROM lamina_recuadro
+        WHERE sheet_id = $1 AND activo AND campo IN ('pvf','pvpr','oferta') ${verPendientes ? '' : 'AND NOT pendiente_nuevo'} ORDER BY id`, [sheetId])).rows;
     // v352 los recuadros 'oferta' son el hueco de la oferta impresa (píldora granate de VCS).
     const rec = todos.filter((r: any) => r.campo !== 'oferta');
     const ofertas = todos.filter((r: any) => r.campo === 'oferta');
@@ -11472,7 +11776,7 @@ async function _etiquetaPdfSiToca(sheetId: number, verPrueba: boolean): Promise<
   if (!(estado === 'activa' || (estado === 'prueba' && verPrueba))) return null;
   if (r.rows[0]?.auto_sin_revisar && !verPrueba) return null;   // v380 nueva sin revisar
 
-  const E = await _cargarEtiquetaLamina(sheetId);
+  const E = await _cargarEtiquetaLamina(sheetId, verPrueba);
   if (!E.pildoras.length && !E.ofertas.length && !E.bloques.length && !E.zonas_baja.length && !E.tablas.length) return null;
   await _prepararTablasEtiqueta(E, sheetId);
   return E;
@@ -11919,7 +12223,11 @@ app.post('/api/sheets/:sheetId/detect-precios-ia', verifyToken, requireAdmin, as
 });
 
 // v380 El cuerpo de «Detectar precios» como funcion: lo usa tambien la etiqueta automatica.
-async function detectarPreciosLamina(sheetId: number, auto = false): Promise<any> {
+// v389 soloZonas: pastillas SOLO para esas zonas (artículo recién entrado en Sage). Los precios se
+// reparten igual entre TODAS las zonas de la lámina (también las que no tienen artículo), para que
+// el de otra tarjeta no caiga en la nuestra; no se borra ni se iguala nada de las demás, y lo que se
+// crea queda pendiente_nuevo (el comercial no lo ve hasta que el admin lo aprueba).
+async function detectarPreciosLamina(sheetId: number, auto = false, soloZonas: number[] | null = null): Promise<any> {
   {
     const s = await pool.query('SELECT imagen_path, catalog_id FROM sheets WHERE id=$1', [sheetId]);
     if (!s.rows.length) return { status: 404, error: 'Lamina no encontrada' };
@@ -11940,8 +12248,8 @@ async function detectarPreciosLamina(sheetId: number, auto = false): Promise<any
               COALESCE(p.precio_pvpr_1, p.precio_pvp) AS bd_pvpr,
               (SELECT max(l.pvl)  FROM tarifa_lab_linea l JOIN tarifa_lab t ON t.id = l.tarifa_id AND t.activa WHERE l.product_id = z.product_id) AS tar_pvl,
               (SELECT max(l.pvpr) FROM tarifa_lab_linea l JOIN tarifa_lab t ON t.id = l.tarifa_id AND t.activa WHERE l.product_id = z.product_id) AS tar_pvpr
-         FROM sheet_zones z JOIN products p ON p.id = z.product_id
-        WHERE z.sheet_id = $1 AND z.product_id IS NOT NULL`, [sheetId]);
+         FROM sheet_zones z ${soloZonas ? 'LEFT' : ''} JOIN products p ON p.id = z.product_id
+        WHERE z.sheet_id = $1 ${soloZonas ? '' : 'AND z.product_id IS NOT NULL'}`, [sheetId]);
     const zonas = zr.rows;
     const soloDig = (s: any) => String(s || '').replace(/\D/g, '');
 
@@ -11983,10 +12291,12 @@ async function detectarPreciosLamina(sheetId: number, auto = false): Promise<any
     }
 
     // Borra los recuadros IA previos de esta lamina (respeta los manuales)
-    await pool.query(`DELETE FROM lamina_recuadro WHERE sheet_id=$1 AND origen='ia'`, [sheetId]);
+    if (soloZonas) await pool.query(`DELETE FROM lamina_recuadro WHERE sheet_id=$1 AND origen='ia' AND zone_id = ANY($2::int[])`, [sheetId, soloZonas]);
+    else await pool.query(`DELETE FROM lamina_recuadro WHERE sheet_id=$1 AND origen='ia'`, [sheetId]);
 
     let creados = 0, con_revisar = 0; const detalle: any[] = [];
     for (const z of zonas) {
+      if (soloZonas && (!soloZonas.includes(z.zone_id) || !z.product_id)) continue;
       let dets = porZona.get(z.zone_id) || [];
       if (!dets.length) continue;
       // v384 Tarjeta con varios tamaños (VCS gel-champú 100 ml y 500 ml): la zona es de UN
@@ -12079,11 +12389,11 @@ async function detectarPreciosLamina(sheetId: number, auto = false): Promise<any
         const ref = a.u.ref;
         const ins = await pool.query(
           `INSERT INTO lamina_recuadro
-            (sheet_id, zone_id, product_id, campo, x, y, ancho, alto, color_fondo, color_texto, tam_rel, alinear, sep_decimal, origen, confianza, revisar, nota, valor_impreso, ancho_max)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'ia',$14,$15,$16,$17,$18) RETURNING id`,
+            (sheet_id, zone_id, product_id, campo, x, y, ancho, alto, color_fondo, color_texto, tam_rel, alinear, sep_decimal, origen, confianza, revisar, nota, valor_impreso, ancho_max, pendiente_nuevo)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'ia',$14,$15,$16,$17,$18,$19) RETURNING id`,
           [sheetId, z.zone_id, z.product_id, a.campo,
            ref.x, ref.y, ref.ancho, ref.alto, ref.color_fondo, ref.color_texto, ref.tam_rel, ref.alinear, sepLamina,
-           Math.max(0, a.conf), a.revisar, a.nota.join('; ').slice(0, 200) || null, a.u.valorIA, ref.ancho_max ?? null]);
+           Math.max(0, a.conf), a.revisar, a.nota.join('; ').slice(0, 200) || null, a.u.valorIA, ref.ancho_max ?? null, !!soloZonas]);
         creados++; if (a.revisar) con_revisar++;
         detalle.push({ product_id: z.product_id, codigo: z.producto_codigo, campo: a.campo, confianza: Math.max(0, a.conf), revisar: a.revisar, nota: a.nota.join('; '), recuadro_id: ins.rows[0].id });
       }
@@ -12091,7 +12401,7 @@ async function detectarPreciosLamina(sheetId: number, auto = false): Promise<any
     // Los precios de una MISMA COLUMNA de tabla van todos del mismo tamaño en el papel.
     // La IA los mide uno a uno y de vez en cuando se pasa (pilla la raya de la tabla o
     // el rabo de una coma) y ese precio sale gigante. Se igualan al terminar.
-    const igualados = await homogeneizarRecuadrosLamina(sheetId);
+    const igualados = soloZonas ? 0 : await homogeneizarRecuadrosLamina(sheetId);
     return { creados, con_revisar, total_detectados: detec.length, descartados_fuera, zonas_producto: zonas.length, igualados, detalle };
   }
 }
@@ -12407,7 +12717,7 @@ async function recomponerLaminaHoy(sheetId: number, tarifa: number, sinRecuadros
 
   // Con la etiqueta nueva, sus píldoras sustituyen a la reescritura antigua de precios.
   const recs = sinRecuadros ? [] : (await pool.query(
-    `SELECT * FROM lamina_recuadro WHERE sheet_id=$1 AND activo=TRUE AND revisar=FALSE`, [sheetId])).rows;
+    `SELECT * FROM lamina_recuadro WHERE sheet_id=$1 AND activo=TRUE AND revisar=FALSE AND NOT pendiente_nuevo`, [sheetId])).rows;
   const zonas = (await pool.query(
     `SELECT id, product_id, x, y, ancho, alto FROM sheet_zones WHERE sheet_id=$1 AND product_id IS NOT NULL`, [sheetId])).rows;
   const prodIds = Array.from(new Set<number>([...recs.map((r: any) => r.product_id), ...zonas.map((z: any) => z.product_id)].filter(Boolean)));

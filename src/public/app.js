@@ -4,7 +4,7 @@
 // Versión visible de la app. IMPORTANTE: subirla a la vez que CACHE_VERSION en
 // sw.js (app.js y sw.js se cachean juntos en el shell del SW, así que esta
 // constante refleja la versión REALMENTE cargada, no la última del servidor).
-const APP_VERSION = 'v388 · 9 dic 2026';
+const APP_VERSION = 'v389 · 10 dic 2026';
 const API = '';
 
 // ============================================================================
@@ -5483,6 +5483,8 @@ function pintarEtiquetaNueva() {
     const base = forma && Number(r.tam_rel) > 0 ? Number(r.tam_rel) : _tamBasePildora(r, E.tam_pildora);
     s.style.fontSize = px(base * 0.78);
     if (r.color_pildora) s.style.background = r.color_pildora;   // v379 color propio (PVPR azul bajo el PVL)
+    // v389 pastilla puesta sola (artículo nuevo de Sage), aún sin aprobar: solo la ve el admin, recuadrada en naranja.
+    if (r.pendiente_nuevo) { s.style.outline = '2px dashed #f97316'; s.style.outlineOffset = '2px'; s.title = 'Pastilla nueva sin aprobar: los comerciales aún no la ven'; }
     p.appendChild(s);
     pintadas.push({ r, p, s, base });
   });
@@ -5554,16 +5556,36 @@ function pintarEtiquetaNueva() {
         ${(A.dudas || []).length ? `<div style="margin-top:4px"><b>Dudas:</b><ul style="margin:2px 0 0 18px">${A.dudas.map(d => '<li>' + escape(d) + '</li>').join('')}</ul></div>` : ''}
         <button class="btn btn-pequeno" style="margin-top:4px" onclick="rehacerEtiquetaAuto(${_etqSheetId})">🔁 Preparar de nuevo</button>
       </div>` : '';
+    // v389 Pastillas puestas solas porque su artículo acaba de entrar en Sage.
+    const nuevas = (E.pildoras || []).filter(r => r.pendiente_nuevo);
+    const nuevasHtml = nuevas.length ? `<div style="margin:6px 0;padding:6px 8px;border-radius:6px;background:#fff7ed;border:1px solid #fdba74">
+        🆕 <b>${nuevas.length} pastilla(s) nueva(s)</b> (recuadradas en naranja): ${escape(Array.from(new Set(nuevas.map(r => (D[r.product_id] || {}).nombre || ('#' + r.product_id)))).join(', '))}.
+        Su artículo acaba de entrar en Sage. <b>Los comerciales no las ven hasta que las apruebes.</b>
+        <div style="margin-top:4px">
+          <button class="btn btn-pequeno" onclick="pastillasNuevas(${_etqSheetId}, 'aprobar')">✅ Aprobar pastillas nuevas</button>
+          <button class="btn btn-pequeno" style="margin-left:4px" onclick="pastillasNuevas(${_etqSheetId}, 'quitar')">🗑️ Quitarlas</button>
+        </div>
+      </div>` : '';
     panel.innerHTML = `<div class="etq-avisos">
         <b>🏷️ Etiqueta nueva</b> · catálogo en <b>${E.estado === 'activa' ? 'ACTIVO (la ven todos)' : 'prueba (solo tú)'}</b>
         · ${(E.pildoras || []).length} precio(s), ${(E.bloques || []).length} bloque(s)${tablas.length ? ', ' + tablas.length + ' tabla(s) de lote al día' : ''}
         <button class="btn btn-pequeno" style="margin-left:8px;background:${rev ? '#dcfce7' : '#fff'}" onclick="marcarEtiquetaRevisada(${_etqSheetId}, ${rev ? 'false' : 'true'})">${rev ? '✅ Revisada (quitar)' : (A ? '✅ Aprobar' : '☑️ Marcar revisada')}</button>
         <button class="btn btn-pequeno" style="margin-left:4px" onclick="verEtiquetasPorRevisar()">📋 Nuevas por revisar</button>
         ${autoHtml}
+        ${nuevasHtml}
         ${filas.length ? `<ul>${filas.map(x => `<li><b>${escape(x.d.nombre || ('#' + x.id))}</b>: ${x.d.avisos.map(escape).join(' · ')}</li>`).join('')}</ul>`
           : '<div class="etq-ok">Sin avisos: todos los datos cuadran.</div>'}
       </div>`;
   }
+}
+
+// v389 Aprobar o quitar las pastillas puestas solas por artículos nuevos de Sage.
+async function pastillasNuevas(sheetId, accion) {
+  if (accion === 'quitar' && !confirm('¿Quitar las pastillas nuevas de esta lámina? Podrás ponerlas a mano.')) return;
+  try {
+    await api('/api/sheets/' + sheetId + '/pastillas-nuevas', { method: 'POST', body: { accion } });
+    await cargarEtiquetaNueva(sheetId);
+  } catch (e) { alert('No se pudo: ' + e.message); }
 }
 
 // v380 Rehacer la etiqueta automática (borra lo de la IA; lo hecho a mano se queda).
@@ -5590,7 +5612,8 @@ async function verEtiquetasPorRevisar() {
       </div>
       ${L.length ? L.map(x => `<div style="padding:8px 0;border-bottom:1px solid #eee">
           <a href="#" onclick="event.preventDefault();this.closest('.modal-bg').remove();abrirLaminaEtqAuto(${x.catalog_id}, ${x.id})"><b>${escape(x.catalogo)}</b> · lámina ${x.orden}${x.titulo ? ' · ' + escape(x.titulo) : ''}</a>
-          · ${x.etiqueta_auto_estado === 'lista' ? 'lista' : x.etiqueta_auto_estado === 'error' ? '<b style="color:#b91c1c">error</b>' : 'preparándose'}
+          · ${x.pastillas_nuevas && !x.etiqueta_auto_at ? '🆕 ' + x.pastillas_nuevas + ' pastilla(s) nueva(s) de artículos recién entrados en Sage'
+              : x.etiqueta_auto_estado === 'lista' ? 'lista' : x.etiqueta_auto_estado === 'error' ? '<b style="color:#b91c1c">error</b>' : 'preparándose'}
           ${(x.dudas || []).length ? `<div style="font-size:13px;color:#9a3412">${x.dudas.length} duda(s): ${x.dudas.slice(0, 3).map(escape).join(' · ')}${x.dudas.length > 3 ? '…' : ''}</div>` : ''}
         </div>`).join('') : '<p>No hay ninguna: todas las láminas nuevas están aprobadas.</p>'}
     </div>`;
