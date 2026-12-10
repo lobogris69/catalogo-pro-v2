@@ -1538,6 +1538,7 @@ async function initDB(): Promise<void> {
       -- v389 pastilla puesta sola porque su artículo acaba de entrar en Sage: el comercial no la
       --   ve hasta que el admin la aprueba (la lámina se sigue viendo como antes).
       ALTER TABLE lamina_recuadro ADD COLUMN IF NOT EXISTS pendiente_nuevo BOOLEAN NOT NULL DEFAULT FALSE;
+      ALTER TABLE sheets ADD COLUMN IF NOT EXISTS rotulo_vivo JSONB;
       -- v389 INVENTARIO de lo impreso: cada artículo que la IA lee en una lámina (C.N., ref, nombre,
       --   sitio). Los que aún no están en Sage esperan aquí: cuando entran, se les pone la pastilla.
       CREATE TABLE IF NOT EXISTS lamina_impreso (
@@ -6857,18 +6858,28 @@ async function inventariarLamina(sheetId: number): Promise<{ impresos: number; e
   await pool.query(`DELETE FROM lamina_impreso WHERE sheet_id = $1`, [sheetId]);
   let enlazados = 0, falta = 0;
   for (const z of leidas) {
-    // Zona de la lámina que más se solapa con lo leído (sobre el área de la menor de las dos).
-    let mejor: any = null, mejorA = 0;
-    for (const q of zonas) {
-      if (usadas.has(q.id)) continue;
-      const ix = Math.max(0, Math.min(z.x + z.width, q.x + q.ancho) - Math.max(z.x, q.x));
-      const iy = Math.max(0, Math.min(z.y + z.height, q.y + q.alto) - Math.max(z.y, q.y));
-      const a = (ix * iy) / Math.max(0.01, Math.min(z.width * z.height, q.ancho * q.alto));
-      if (a > mejorA) { mejorA = a; mejor = q; }
+    // v391 (10-dic) MANDA LO LEÍDO, no la zona. Antes el artículo salía de la zona que más se
+    // solapaba y, si la IA daba cajas grandes o iguales para todas las filas de una tabla (Sawes:
+    // cada fila «media página»), cada fila se quedaba con una zona cualquiera: enlaces cruzados.
+    // Ahora: 1) el artículo sale del C.N./ref/nombre leídos; 2) la zona es la de ESE artículo;
+    // 3) solo si no se resuelve, el de la zona solapada, y solo si su nombre cuadra con lo leído.
+    let pid: number | null = await _resolverImpreso(z.codigo_nacional, z.codigo_fabricante, z.descripcion);
+    let mejor: any = pid ? zonas.find((q: any) => !usadas.has(q.id) && Number(q.product_id) === pid) || null : null;
+    // Una caja de más de 1/6 de la lámina no es la fila de un artículo: no sirve para elegir zona.
+    if (!mejor && z.width * z.height <= 10000 / 6) {
+      let mejorA = 0;
+      for (const q of zonas) {
+        if (usadas.has(q.id)) continue;
+        if (pid && q.product_id && Number(q.product_id) !== pid) continue;   // zona de OTRO artículo
+        const ix = Math.max(0, Math.min(z.x + z.width, q.x + q.ancho) - Math.max(z.x, q.x));
+        const iy = Math.max(0, Math.min(z.y + z.height, q.y + q.alto) - Math.max(z.y, q.y));
+        const a = (ix * iy) / Math.max(0.01, Math.min(z.width * z.height, q.ancho * q.alto));
+        if (a > mejorA) { mejorA = a; mejor = q; }
+      }
+      if (mejorA < 0.25) mejor = null;
     }
-    if (mejorA < 0.25) mejor = null; else usadas.add(mejor.id);
-    let pid: number | null = mejor && mejor.product_id ? Number(mejor.product_id) : null;
-    if (!pid) pid = await _resolverImpreso(z.codigo_nacional, z.codigo_fabricante, z.descripcion);
+    if (mejor) usadas.add(mejor.id);
+    if (!pid && mejor && mejor.product_id && await _nombreCuadraConLeido(Number(mejor.product_id), z.descripcion)) pid = Number(mejor.product_id);
     await _apuntarImpreso(sheetId, mejor ? mejor.id : null, z, pid);
     if (pid) enlazados++; else falta++;
   }
@@ -11587,8 +11598,10 @@ app.get('/api/sheets/:sheetId/etiqueta-nueva', verifyToken, async (req: AuthRequ
     const esAdmin = (req.user as any)?.role === 'admin' || !!(req.user as any)?._realAdminId;
     // v380 Lamina nueva preparada sola: el comercial no la ve hasta que el admin la revisa.
     const autoSinRevisar = !!s.etiqueta_auto_at && !s.etiqueta_revisada_at;
-    if ((s.estado !== 'activa' || autoSinRevisar) && !esAdmin) { res.json({ success: true, estado: s.estado, visible: false }); return; }
-    const E = await _cargarEtiquetaLamina(sheetId, esAdmin);
+    const rotulo = await _rotuloVivo(sheetId);   // v391 sale siempre, con o sin etiqueta
+    if ((s.estado !== 'activa' || autoSinRevisar) && !esAdmin) { res.json({ success: true, estado: s.estado, visible: false, rotulo }); return; }
+    const E: any = await _cargarEtiquetaLamina(sheetId, esAdmin);
+    E.rotulo = rotulo;
     let dudas: string[] = [];
     try { dudas = s.etiqueta_auto_nota ? JSON.parse(s.etiqueta_auto_nota) : []; } catch { dudas = [String(s.etiqueta_auto_nota)]; }
     res.json({
@@ -11773,14 +11786,58 @@ async function _etiquetaPdfSiToca(sheetId: number, verPrueba: boolean): Promise<
     `SELECT COALESCE(c.etiqueta_nueva,'no') AS estado, (s.etiqueta_auto_at IS NOT NULL AND s.etiqueta_revisada_at IS NULL) AS auto_sin_revisar
        FROM sheets s JOIN catalogs c ON c.id = s.catalog_id WHERE s.id = $1`, [sheetId]);
   const estado = r.rows[0]?.estado || 'no';
-  if (!(estado === 'activa' || (estado === 'prueba' && verPrueba))) return null;
-  if (r.rows[0]?.auto_sin_revisar && !verPrueba) return null;   // v380 nueva sin revisar
+  // v391 El rótulo vivo (portada) sale SIEMPRE, con o sin etiqueta nueva. soloRotulo = no hay
+  // etiqueta: la lámina sigue con su reescritura de precios de siempre.
+  const rotulo = await _rotuloVivo(sheetId);
+  const soloRot = () => rotulo ? { tam_pildora: 1.8, pildoras: [], ofertas: [], bloques: [], zonas_baja: [], datos: {}, tablas: [], rotulo, soloRotulo: true } : null;
+  if (!(estado === 'activa' || (estado === 'prueba' && verPrueba))) return soloRot();
+  if (r.rows[0]?.auto_sin_revisar && !verPrueba) return soloRot();   // v380 nueva sin revisar
 
-  const E = await _cargarEtiquetaLamina(sheetId, verPrueba);
-  if (!E.pildoras.length && !E.ofertas.length && !E.bloques.length && !E.zonas_baja.length && !E.tablas.length) return null;
+  const E: any = await _cargarEtiquetaLamina(sheetId, verPrueba);
+  if (!E.pildoras.length && !E.ofertas.length && !E.bloques.length && !E.zonas_baja.length && !E.tablas.length) return soloRot();
   await _prepararTablasEtiqueta(E, sheetId);
+  E.rotulo = rotulo;
   return E;
 }
+
+// v391 RÓTULO VIVO (Fernando, 10-dic): la portada del catálogo general ponía la fecha a mano
+// («Año 2026») y había que rehacerla y subirla a cada cambio. Un recuadro de la lámina
+// (sheets.rotulo_vivo = {x,y,ancho,alto,plantilla?,fondo?,color?}, en %) se tapa y se escribe
+// con el mes y año del último cambio del catálogo y su versión. Visor, PDF e imagen.
+const MESES_ROT = ['Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio', 'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre'];
+async function _rotuloVivo(sheetId: number): Promise<any | null> {
+  const r = await pool.query(
+    `SELECT s.rotulo_vivo, c.version,
+            GREATEST(c.updated_at, (SELECT max(s2.updated_at) FROM sheets s2 WHERE s2.catalog_id = c.id AND s2.retirada_at IS NULL)) AS fecha
+       FROM sheets s JOIN catalogs c ON c.id = s.catalog_id WHERE s.id = $1`, [sheetId]);
+  const f = r.rows[0];
+  const R = f?.rotulo_vivo;
+  if (!R || ![R.x, R.y, R.ancho, R.alto].every((v: any) => Number.isFinite(Number(v)))) return null;
+  const d = new Date(f.fecha || Date.now());
+  const madrid = new Date(d.toLocaleString('en-US', { timeZone: 'Europe/Madrid' }));
+  const texto = String(R.plantilla || '{mes} {año} · Versión {version}')
+    .replace(/\{mes\}/g, MESES_ROT[madrid.getMonth()]).replace(/\{año\}/g, String(madrid.getFullYear()))
+    .replace(/\{version\}/g, String(f.version || 1));
+  return { x: Number(R.x), y: Number(R.y), ancho: Number(R.ancho), alto: Number(R.alto), fondo: R.fondo || '#ffffff', color: R.color || '#2b2a29', texto };
+}
+
+// Admin: poner, mover o quitar el rótulo vivo de una lámina. Cuerpo {x,y,ancho,alto,plantilla?} o {quitar:true}.
+app.put('/api/sheets/:id/rotulo-vivo', verifyToken, requireRealAdmin, async (req: AuthRequest, res: Response) => {
+  try {
+    const b = req.body || {};
+    let val: any = null;
+    if (!b.quitar) {
+      const n = (k: string) => Number(b[k]);
+      if (!['x', 'y', 'ancho', 'alto'].every(k => Number.isFinite(n(k)))) { res.status(400).json({ success: false, error: 'Faltan x, y, ancho, alto (en %)' }); return; }
+      val = { x: n('x'), y: n('y'), ancho: n('ancho'), alto: n('alto') };
+      if (b.plantilla) val.plantilla = String(b.plantilla).slice(0, 120);
+      if (/^#[0-9a-fA-F]{3,6}$/.test(String(b.fondo || ''))) val.fondo = b.fondo;
+      if (/^#[0-9a-fA-F]{3,6}$/.test(String(b.color || ''))) val.color = b.color;
+    }
+    await pool.query(`UPDATE sheets SET rotulo_vivo = $2 WHERE id = $1`, [Number(req.params.id), val ? JSON.stringify(val) : null]);
+    res.json({ success: true, rotulo: await _rotuloVivo(Number(req.params.id)) });
+  } catch (e) { res.status(500).json({ success: false, error: (e as Error).message }); }
+});
 function _verPruebaEtiqueta(req: AuthRequest): boolean {
   const esAdmin = (req.user as any)?.role === 'admin' || !!(req.user as any)?._realAdminId;
   return esAdmin && String((req.query as any)?.etiqueta || '') === '1';
@@ -12067,6 +12124,16 @@ function _disenoEtiqueta(E: any, pageW: number, pageH: number): PrimEtq[] {
       }
       cy += gap;
     }
+  }
+  // 4) v391 RÓTULO VIVO (portada): tapa y texto centrado (mes, año y versión del catálogo).
+  if (E.rotulo && E.rotulo.texto) {
+    const R = E.rotulo, rx = X(R.x), ry = Y(R.y), rw = X(R.ancho), rh = Y(R.alto);
+    P.push({ t: 'rect', x: rx, y: ry, w: rw, h: rh, fill: _colorEtq(R.fondo || '#ffffff') });
+    let fs = rh * 0.62;
+    const tw0 = _anchoTextoEtq(t(R.texto), fs, true);
+    if (tw0 > rw * 0.96) fs = fs * rw * 0.96 / tw0;
+    const tw = _anchoTextoEtq(t(R.texto), fs, true);
+    P.push({ t: 'text', x: rx + (rw - tw) / 2, y: ry + rh / 2 + fs * BASE, s: t(R.texto), size: fs, bold: true, color: _colorEtq(R.color || '#2b2a29') });
   }
   // 3) ARTÍCULOS DE BAJA: velo blanco y banda roja girada «Ya no disponible».
   for (const z of (E.zonas_baja || [])) {
@@ -12883,7 +12950,7 @@ app.get('/api/sheets/:id/recompuesta', verifyToken, async (req: AuthRequest, res
     // en lugar de la reescritura antigua de precios.
     let E: any = null;
     try { E = await _etiquetaPdfSiToca(sid, _verPruebaEtiqueta(req)); } catch (_) { E = null; }
-    let buf = await recomponerLaminaHoy(sid, tarifa, !!E);
+    let buf = await recomponerLaminaHoy(sid, tarifa, !!E && !E.soloRotulo);
     if (!buf) { res.status(404).json({ success: false, error: 'Lamina o imagen no encontrada' }); return; }
     if (E) buf = await _ponerEtiquetaEnImagen(buf, E);
     res.setHeader('Content-Type', 'image/png');
@@ -12937,7 +13004,7 @@ app.get('/api/catalogs/:id/pdf-hoy', verifyToken, async (req: AuthRequest, res: 
     for (const s of laminas) {
       let E: any = null;
       try { E = await _etiquetaPdfSiToca(Number(s.id), verPrueba); } catch (_) { E = null; }
-      const buf = await recomponerLaminaHoy(s.id, tarifa, !!E);
+      const buf = await recomponerLaminaHoy(s.id, tarifa, !!E && !E.soloRotulo);
       if (!buf) continue;
       const m = await sharp(buf).metadata();
       const w = m.width || pageW, h = m.height || pageW;
@@ -13018,7 +13085,7 @@ async function _escribirPdfHoy(laminas: any[], tarifa: number, destStream: any, 
   for (const s of laminas) {
     let E: any = null;
     try { E = await _etiquetaPdfSiToca(Number(s.id), verPruebaEtiqueta); } catch (_) { E = null; }
-    const buf = await recomponerLaminaHoy(s.id, tarifa, !!E);
+    const buf = await recomponerLaminaHoy(s.id, tarifa, !!E && !E.soloRotulo);
     if (buf) {
       const m = await sharp(buf).metadata();
       const w = m.width || pageW, h = m.height || pageW;

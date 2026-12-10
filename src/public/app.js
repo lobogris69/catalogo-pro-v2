@@ -4,7 +4,7 @@
 // Versión visible de la app. IMPORTANTE: subirla a la vez que CACHE_VERSION en
 // sw.js (app.js y sw.js se cachean juntos en el shell del SW, así que esta
 // constante refleja la versión REALMENTE cargada, no la última del servidor).
-const APP_VERSION = 'v390 · 10 dic 2026';
+const APP_VERSION = 'v391 · 10 dic 2026';
 const API = '';
 
 // ============================================================================
@@ -5436,6 +5436,31 @@ function _huecoPildora(r, todas) {
   return Math.max(Number(r.ancho), lim - x);
 }
 
+// v391 RÓTULO VIVO de la portada (mes, año y versión del catálogo; lo calcula el servidor).
+// Se pinta siempre, con o sin etiqueta nueva. Mismo dibujo que el PDF (_disenoEtiqueta, punto 4).
+function _pintarRotuloVivo(capa) {
+  const R = _etqNueva && _etqNueva.rotulo;
+  if (!R || !R.texto) return;
+  const wrapper = document.getElementById('visor-imagen-wrapper');
+  const img = wrapper ? wrapper.querySelector('img') : null;
+  const anchoPx = wrapper ? wrapper.clientWidth : 0;
+  if (!anchoPx || !img || !(img.complete && img.naturalWidth > 0)) return; // se repinta en el onload
+  const altoPx = anchoPx * img.naturalHeight / img.naturalWidth;
+  const d = document.createElement('div');
+  d.className = 'etq-rotulo-vivo';
+  d.style.cssText = `position:absolute;left:${R.x}%;top:${R.y}%;width:${R.ancho}%;height:${R.alto}%;background:${R.fondo || '#fff'};`
+    + `color:${R.color || '#2b2a29'};display:flex;align-items:center;justify-content:center;font-family:Arial,Helvetica,sans-serif;`
+    + `font-weight:700;white-space:nowrap;overflow:hidden;z-index:2;`;
+  const s = document.createElement('span');
+  s.textContent = R.texto;
+  d.appendChild(s);
+  capa.appendChild(d);
+  const h = R.alto * altoPx / 100, w = R.ancho * anchoPx / 100;
+  let fs = h * 0.62;
+  s.style.fontSize = fs.toFixed(1) + 'px';
+  if (s.offsetWidth > w * 0.96) s.style.fontSize = (fs * w * 0.96 / s.offsetWidth).toFixed(1) + 'px';
+}
+
 function pintarEtiquetaNueva() {
   const capa = document.getElementById('visor-etiqueta-capa');
   const viejos = document.getElementById('visor-recuadros-capa');
@@ -5446,6 +5471,7 @@ function pintarEtiquetaNueva() {
   // Con la etiqueta nueva encendida, la reescritura antigua de precios no se pinta debajo.
   if (viejos) viejos.style.display = on ? 'none' : '';
   if (panel) panel.innerHTML = '';
+  _pintarRotuloVivo(capa);
   if (!on) return;
   const wrapper = document.getElementById('visor-imagen-wrapper');
   const img = wrapper ? wrapper.querySelector('img') : null;
