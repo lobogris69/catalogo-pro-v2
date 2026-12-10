@@ -466,6 +466,10 @@ html {
   background: #fee;
   color: var(--rojo);
 }
+@media (max-width: 1024px) {   /* v394 tablet: los botones bajan debajo del nombre en vez de salirse */
+  .comercial-card { flex-wrap: wrap; }
+  .comercial-card-acciones { flex-shrink: 1; min-width: 0; max-width: 100%; }
+}
 @media (max-width: 640px) {
   .comercial-card { flex-direction: column; align-items: stretch; }
   .comercial-card-acciones { justify-content: flex-start; }
@@ -650,6 +654,7 @@ html {
   grid-template-columns: 320px 1fr;
   gap: 1.2rem;
 }
+.editor-grid > * { min-width: 0; }   /* v394: un contenido ancho ya no estira la columna fuera de la pantalla */
 @media (max-width: 768px) {
   .editor-grid { grid-template-columns: 1fr; }
 }
@@ -4227,12 +4232,31 @@ body.con-banner-update .barra-enlace {
   font-size: 13px;
 }
 
+/* v394 TABLET en el editor de zonas (Fernando, 10-dic: «no se me arrastran con el dedo»).
+   - Cabecera compacta: los botones ocupaban 3-4 filas y dejaban la lámina pequeña.
+   - Con dedo, cada cuadro de precio / tabla / asa se agarra con un margen invisible alrededor
+     (medían 6 px de alto y el dedo caía fuera: se ponía a dibujar un recuadro nuevo). */
+@media (max-width: 1400px) {
+  .zonas-editor-header { padding: 6px 10px; }
+  .zonas-editor-header .btn { padding: 5px 9px; font-size: 12.5px; min-height: 0; }
+  .zonas-editor-header h2, .zonas-editor-header h3 { font-size: 15px; }
+}
+@media (pointer: coarse) {
+  .zona-recuadro-ov::before, .zona-tabla-ov::before {
+    content: ''; position: absolute; inset: -7px -5px; z-index: -1;
+  }
+  .zona-recuadro-asa { min-width: 16px; min-height: 16px; }
+}
+/* Mientras está abierto el editor, los botones flotantes no tapan la lámina. */
+body:has(.zonas-editor-overlay) .btn-incidencia,
+body:has(.zonas-editor-overlay) .btn-incidencia-bandeja { display: none !important; }
+
 /* Responsive: en móvil/tablet vertical el panel va abajo */
 @media (max-width: 768px) {
   .zonas-editor-body { flex-direction: column; }
   .zonas-editor-panel {
     width: auto;
-    max-height: 55vh;
+    max-height: 34vh;   /* v394: era 55vh y la lámina se quedaba en 240 px de alto */
     -webkit-overflow-scrolling: touch;
     border-top: 2px solid #e5e7eb;
   }

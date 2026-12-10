@@ -4,7 +4,7 @@
 // Versión visible de la app. IMPORTANTE: subirla a la vez que CACHE_VERSION en
 // sw.js (app.js y sw.js se cachean juntos en el shell del SW, así que esta
 // constante refleja la versión REALMENTE cargada, no la última del servidor).
-const APP_VERSION = 'v393 · 10 dic 2026';
+const APP_VERSION = 'v394 · 10 dic 2026';
 const API = '';
 
 // ============================================================================
@@ -18244,6 +18244,8 @@ function _hacerRecuadroArrastrable(d, rec, sheetId) {
     document.removeEventListener('touchmove', move); document.removeEventListener('touchend', up);
     if (!st) return;
     const s = st; st = null;
+    // v394: si a mitad se puso el segundo dedo (ampliar/moverse), no se guarda nada
+    if (_zonasEditor.gesto2) { renderRecuadrosEnLienzo(sheetId); return; }
     // Clic SIN arrastrar (solo en modo mover) -> abrir la ficha del recuadro
     const movido = (s.nx != null && (Math.abs(s.nx - s.x0) > 0.05 || Math.abs(s.ny - s.y0) > 0.05));
     const estirado = (s.nw != null && (Math.abs(s.nw - s.w0) > 0.05 || Math.abs(s.nh - s.h0) > 0.05));
@@ -18383,6 +18385,7 @@ function _hacerTablaArrastrable(d, a, sheetId) {
     document.removeEventListener('mousemove', move); document.removeEventListener('mouseup', up);
     document.removeEventListener('touchmove', move); document.removeEventListener('touchend', up);
     if (!st) return; const s = st; st = null;
+    if (_zonasEditor.gesto2) { renderTablasEnLienzo(sheetId, _zonasEditor.catalogId); return; }   // v394 segundo dedo
     const changed = (s.nx != null && (Math.abs(s.nx - s.x0) > 0.05 || Math.abs(s.ny - s.y0) > 0.05)) || (s.nw != null && (Math.abs(s.nw - s.w0) > 0.05 || Math.abs(s.nh - s.h0) > 0.05));
     if (!changed) return;
     const body = {};
@@ -18881,7 +18884,7 @@ async function abrirEditorZonas(sheetId, catalogId) {
           <span id="zonas-zoom-label">100%</span>
           <button type="button" onclick="zoomLienzo(0.25)" title="Acercar">+</button>
           <button type="button" onclick="zoomLienzoReset()" title="Ajustar a la ventana">Ajustar</button>
-          <span style="font-size:11px;color:#9ca3af;margin-left:6px">🖱️ Rueda del ratón sobre la lámina = ampliar/reducir donde apuntas; arrastra las barras para moverte.</span>
+          <span style="font-size:11px;color:#9ca3af;margin-left:6px">🖱️ Rueda del ratón = ampliar/reducir donde apuntas · 👆 En tablet: pellizca con dos dedos para ampliar y arrastra con dos dedos para moverte; con un dedo mueves los cuadros.</span>
         </div>
         <div class="zonas-lienzo-wrap" id="zonas-lienzo-wrap">
           <img src="${escape(vurl(sheet.imagen_path, sheet))}" class="zonas-lienzo-img" id="zonas-lienzo-img" draggable="false" alt="">
@@ -19186,6 +19189,40 @@ function montarLienzoZonas() {
       col.scrollTop = cy * k - (e.clientY - r.top);
     }
   }, { passive: false });
+
+  // v394 TABLET: DOS DEDOS = pellizcar para ampliar/reducir y arrastrar para moverse por la
+  // lámina (un dedo sigue siendo mover cuadros / dibujar). Va en fase de CAPTURA en la columna
+  // para enterarse antes que los cuadros, que paran la propagación.
+  if (col && !col._gesto2) {
+    col._gesto2 = true;
+    let g = null;
+    const medio = (t) => ({ x: (t[0].clientX + t[1].clientX) / 2, y: (t[0].clientY + t[1].clientY) / 2 });
+    const dist = (t) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
+    col.addEventListener('touchstart', (e) => {
+      if (e.touches.length !== 2) return;
+      e.preventDefault();
+      // el primer dedo pudo empezar a dibujar: se anula
+      _zonasEditor.dibujando = false;
+      if (rectTemp) { rectTemp.remove(); rectTemp = null; }
+      _zonasEditor.gesto2 = true;
+      const m = medio(e.touches), r = col.getBoundingClientRect();
+      g = { d0: dist(e.touches) || 1, z0: _zonasEditor.zoom || 1, mx: m.x, my: m.y,
+            cx: m.x - r.left + col.scrollLeft, cy: m.y - r.top + col.scrollTop };
+    }, { passive: false, capture: true });
+    col.addEventListener('touchmove', (e) => {
+      if (!g || e.touches.length !== 2) return;
+      e.preventDefault(); e.stopPropagation();
+      const m = medio(e.touches), r = col.getBoundingClientRect();
+      const z1 = Math.max(1, Math.min(5, g.z0 * dist(e.touches) / g.d0));
+      if (Math.abs(z1 - (_zonasEditor.zoom || 1)) > 0.01) { _zonasEditor.zoom = z1; aplicarZoomLienzo(); }
+      const k = (_zonasEditor.zoom || 1) / g.z0;
+      col.scrollLeft = g.cx * k - (m.x - r.left);
+      col.scrollTop = g.cy * k - (m.y - r.top);
+    }, { passive: false, capture: true });
+    const fin = (e) => { if (g && e.touches.length < 2) { g = null; setTimeout(() => { _zonasEditor.gesto2 = false; }, 250); } };
+    col.addEventListener('touchend', fin, { capture: true });
+    col.addEventListener('touchcancel', fin, { capture: true });
+  }
 }
 
 function renderZonasEnCapa() {
