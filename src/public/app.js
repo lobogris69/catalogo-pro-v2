@@ -4,7 +4,7 @@
 // Versión visible de la app. IMPORTANTE: subirla a la vez que CACHE_VERSION en
 // sw.js (app.js y sw.js se cachean juntos en el shell del SW, así que esta
 // constante refleja la versión REALMENTE cargada, no la última del servidor).
-const APP_VERSION = 'v391 · 10 dic 2026';
+const APP_VERSION = 'v392 · 10 dic 2026';
 const API = '';
 
 // ============================================================================
@@ -5073,6 +5073,9 @@ function engancharGestosPresentacion() {
   engancharLongPressParaPin();
   // Zonas clicables: en visita se pintan todas (producto/familia/comisión). Los ENLACES
   // a otros catálogos se pintan SIEMPRE (también al previsualizar): son navegación pura.
+  // v392 La etiqueta se pide YA, a la vez que las zonas (antes, después: un viaje más de espera).
+  const _wEtq = document.getElementById('visor-imagen-wrapper');
+  if (_wEtq && navigator.onLine) cargarEtiquetaNueva(Number(_wEtq.dataset.sheetId), true);
   cargarZonasComercial();
 }
 
@@ -5104,7 +5107,7 @@ async function cargarZonasComercial() {
     pintarZonasComercial();
     if (navigator.onLine) {
       cargarRecuadrosLamina(sheetId);   // F3: recuadros tapar-reescribir
-      cargarEtiquetaNueva(sheetId);     // v346: etiqueta nueva (catálogo paralelo)
+      // v346 etiqueta nueva: v392 se pide antes, al pintar el visor (pintarVisor).
       cargarPreciosVigentesLamina(); // en segundo plano; repinta al llegar
       cargarOfertasLamina();         // F4: etiqueta de oferta vigente
     }
@@ -5311,11 +5314,14 @@ function _etqVisible() {
 
 // v350 TABLAS VIVAS (lotes de expositor): imagen ya dibujada por el servidor con el PVL de
 // Sage, para su hueco. Se pide con token (no vale un src) y se guarda mientras dure la lámina.
-let _etqTablasImg = {};   // id de lamina_tabla -> { url, wRel, hRel } | 'cargando' | 'error'
-async function _cargarTablaViva(t) {
-  if (_etqTablasImg[t.id]) return;
+// v392 Se GUARDAN un rato (no se tiran al cambiar de lámina) y se precargan las de las láminas
+// vecinas: al pasar de lámina, el cuadro ya está y no asoma el precio antiguo (Fernando, 10-dic).
+let _etqTablasImg = {};   // id de lamina_tabla -> { url, wRel, hRel, t } | 'cargando' | 'error'
+const ETQ_CACHE_MS = 2 * 60 * 1000;   // los precios de Sage pueden cambiar: 2 min y se vuelven a pedir
+async function _cargarTablaViva(t, pintar = true) {
+  const v = _etqTablasImg[t.id];
+  if (v === 'cargando' || (v && v.url && Date.now() - v.t < ETQ_CACHE_MS)) return;
   _etqTablasImg[t.id] = 'cargando';
-  const sheetId = _etqSheetId;
   try {
     const headers = {};
     if (token) headers['Authorization'] = 'Bearer ' + token;
@@ -5324,28 +5330,102 @@ async function _cargarTablaViva(t) {
     if (!r.ok) throw new Error('HTTP ' + r.status);
     const wRel = Number(r.headers.get('X-W-Rel')), hRel = Number(r.headers.get('X-H-Rel'));
     const url = URL.createObjectURL(await r.blob());
-    if (_etqSheetId !== sheetId) { URL.revokeObjectURL(url); return; }
-    _etqTablasImg[t.id] = { url, wRel, hRel };
+    // Que se pinte ya decodificada: así aparece de golpe, sin un instante en blanco.
+    try { const im = new Image(); im.src = url; await im.decode(); } catch (_) {}
+    if (v && v.url) URL.revokeObjectURL(v.url);
+    _etqTablasImg[t.id] = { url, wRel, hRel, t: Date.now() };
+    _podarTablasEtq();
   } catch (e) { _etqTablasImg[t.id] = 'error'; }
-  pintarEtiquetaNueva();
+  if (pintar && (_etqNueva && (_etqNueva.tablas || []).some(x => x.id === t.id))) pintarEtiquetaNueva();
+}
+function _podarTablasEtq() {   // como mucho 30 cuadros guardados (los más viejos fuera)
+  const ks = Object.keys(_etqTablasImg).filter(k => _etqTablasImg[k] && _etqTablasImg[k].url)
+    .sort((a, b) => _etqTablasImg[a].t - _etqTablasImg[b].t);
+  while (ks.length > 30) { const k = ks.shift(); URL.revokeObjectURL(_etqTablasImg[k].url); delete _etqTablasImg[k]; }
+}
+
+// v392 Etiqueta de cada lámina guardada 2 min (sheetId -> { r, t }) y peticiones en vuelo.
+const _etqCache = new Map();
+const _etqEnVuelo = new Map();
+function _etqPedir(sheetId) {
+  if (_etqEnVuelo.has(sheetId)) return _etqEnVuelo.get(sheetId);
+  const p = api('/api/sheets/' + sheetId + '/etiqueta-nueva')
+    .then(r => { _etqCache.set(sheetId, { r, t: Date.now() }); if (_etqCache.size > 40) _etqCache.delete(_etqCache.keys().next().value); return r; })
+    .finally(() => _etqEnVuelo.delete(sheetId));
+  _etqEnVuelo.set(sheetId, p);
+  return p;
+}
+function _etqDeCache(sheetId) {
+  const c = _etqCache.get(sheetId);
+  return c && Date.now() - c.t < ETQ_CACHE_MS ? c.r : null;
+}
+function _etqSeVeria(r) {   // ¿esta respuesta pinta algo encima de la lámina?
+  if (!r) return false;
+  if (r.rotulo) return true;
+  return !!r.visible && (r.estado === 'activa' || (esAdminReal() && _etqVerNueva));
+}
+// Precarga etiqueta y cuadros de la anterior y las dos siguientes (sin pintar nada).
+function _precargarEtqVecinas() {
+  if (!navigator.onLine) return;
+  const vis = typeof _visorVisibles === 'function' ? _visorVisibles() : [];
+  const i = appState.visorIndice || 0;
+  [i + 1, i - 1, i + 2].forEach(j => {
+    const s = vis[j];
+    if (!s || !s.id) return;
+    const sid = Number(s.id);
+    const c = _etqDeCache(sid);
+    const seguir = r => { if (_etqSeVeria(r)) (r.tablas || []).forEach(t => _cargarTablaViva(t, false)); };
+    if (c) seguir(c); else _etqPedir(sid).then(seguir).catch(() => {});
+  });
 }
 function _dentroDeTablaEtq(r, tablas) {
   const cx = Number(r.x) + Number(r.ancho) / 2, cy = Number(r.y) + Number(r.alto) / 2;
   return tablas.some(t => cx >= t.x && cx <= t.x + t.ancho && cy >= t.y && cy <= t.y + t.alto);
 }
 
-async function cargarEtiquetaNueva(sheetId) {
-  Object.values(_etqTablasImg).forEach(v => { if (v && v.url) URL.revokeObjectURL(v.url); });
-  _etqTablasImg = {};
-  _etqSheetId = sheetId; _etqNueva = null;
+// usarCache: al pasar de lámina en el visor (lo precargado sale al instante). Tras un cambio
+// (aprobar, revisar, editar) se llama sin él y se pide de nuevo al servidor.
+async function cargarEtiquetaNueva(sheetId, usarCache = false) {
+  _etqSheetId = sheetId;
+  const cache = usarCache ? _etqDeCache(sheetId) : null;
+  if (cache) {
+    _etqNueva = cache;
+    (cache.tablas || []).forEach(t => _cargarTablaViva(t, false));
+    pintarEtiquetaNueva();
+    _esperaEtq(false);
+    setTimeout(_precargarEtqVecinas, 200);
+    return;
+  }
+  _etqNueva = null;
+  // v392 Si lo más probable es que lleve etiqueta (el admin con «Etiqueta nueva: SÍ», o un
+  // catálogo ya activo), la lámina no se enseña hasta saber qué va encima: así nunca asoma el
+  // precio antiguo. Como mucho 2,5 s: con mala cobertura, mejor la lámina que nada.
+  const catId = appState.catalogoActual;
+  if ((esAdminReal() && _etqVerNueva) || _etqCatActiva[catId]) _esperaEtq(true);
   pintarEtiquetaNueva();
   // Al comercial solo le interesa si el catálogo la tiene activa; el servidor ya lo filtra.
   try {
-    const r = await api('/api/sheets/' + sheetId + '/etiqueta-nueva');
+    const r = await _etqPedir(sheetId);
     if (_etqSheetId !== sheetId) return; // ya se pasó a otra lámina
     _etqNueva = r;
+    if (r && r.estado) _etqCatActiva[catId] = r.estado === 'activa';
+    // Con los cuadros ya pedidos antes de enseñar la lámina (si tardan, se tapa su hueco).
+    if (_etqSeVeria(r)) await Promise.race([
+      Promise.all((r.tablas || []).map(t => _cargarTablaViva(t, false))),
+      new Promise(res => setTimeout(res, 1200))]);
+    if (_etqSheetId !== sheetId) return;
   } catch (e) { _etqNueva = null; }
   pintarEtiquetaNueva();
+  _esperaEtq(false);
+  setTimeout(_precargarEtqVecinas, 200);
+}
+const _etqCatActiva = {};   // catálogo -> ¿etiqueta 'activa'? (lo dice la 1.ª respuesta)
+let _etqEsperaTimer = null;
+function _esperaEtq(si) {
+  const w = document.getElementById('visor-imagen-wrapper');
+  clearTimeout(_etqEsperaTimer);
+  if (w) w.classList.toggle('etq-esperando', !!si);
+  if (si) _etqEsperaTimer = setTimeout(() => _esperaEtq(false), 2500);
 }
 
 // Parámetro para que el PDF / la lámina montada lleven la etiqueta en PRUEBA (solo el admin
@@ -5495,7 +5575,12 @@ function pintarEtiquetaNueva() {
   const tablas = E.tablas || [];
   tablas.forEach(t => {
     const im = _etqTablasImg[t.id];
-    if (!im) { _cargarTablaViva(t); return; }
+    // v392 Mientras llega el cuadro, su hueco va en blanco: nunca asoma el precio antiguo.
+    if (!im || im === 'cargando') {
+      if (!im) _cargarTablaViva(t);
+      add('etq-tabla-espera', t.x, t.y, t.ancho, t.alto, '#ffffff');
+      return;
+    }
     if (!im.url) return;
     const el = document.createElement('img');
     el.src = im.url; el.alt = 'Tabla del lote';

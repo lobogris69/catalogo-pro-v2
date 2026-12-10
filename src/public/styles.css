@@ -4282,6 +4282,11 @@ body.con-banner-update .barra-enlace {
 /* v346 ETIQUETA NUEVA (catálogos paralelos): píldora magenta con el precio de Sage sobre
    cada precio impreso, bloque completo (CN, PVL, PVPR, oferta, IVA) y banda de baja. */
 .visor-etiqueta-capa { position: absolute; inset: 0; pointer-events: none; z-index: 1; }
+/* v392 Mientras llega la etiqueta (máx. 2,5 s) la lámina no se enseña: no asoma el precio antiguo. */
+.visor-imagen-wrapper.etq-esperando > img.visor-imagen,
+.visor-imagen-wrapper.etq-esperando > .visor-recuadros-capa { visibility: hidden; }
+.visor-imagen-wrapper.etq-esperando { background: #fff; }
+.etq-tabla-espera { position: absolute; z-index: 0; }
 .etq-tapa { position: absolute; }
 .etq-tabla { position: absolute; display: block; max-width: none; }   /* v350 tabla viva del lote */
 .etq-pildora {
