@@ -541,6 +541,14 @@ export async function detectarPreciosIA(rutaImagenAbs: string): Promise<PrecioDe
             { role: 'user', content: [{ type: 'image_url', image_url: { url: dataUrl, detail: 'high' } }] }
           ]
         });
+        // v397 (10-dic, lámina 927 Coronation): a veces OpenAI contesta VACÍO sin error (2 de 3
+        // intentos en el servidor; a mano funcionaba 3 de 3). Una respuesta vacía también se reintenta.
+        if (!String(resp?.choices?.[0]?.message?.content || '').trim()) {
+          ultimoError = new Error('respuesta vacía (finish=' + resp?.choices?.[0]?.finish_reason + ')');
+          resp = null;
+          await new Promise(r => setTimeout(r, 1500 * Math.pow(2, intento)));
+          continue;
+        }
         break;
       } catch (e: any) {
         ultimoError = e;
@@ -549,7 +557,7 @@ export async function detectarPreciosIA(rutaImagenAbs: string): Promise<PrecioDe
         await new Promise(r => setTimeout(r, 1500 * Math.pow(2, intento)));
       }
     }
-    if (!resp) { _ultimoError = String(ultimoError?.message || 'sin resp'); return null; }
+    if (!resp) { _ultimoError = 'La IA no contestó tras 3 intentos: ' + String(ultimoError?.message || 'sin resp'); return null; }
     const texto = resp.choices?.[0]?.message?.content?.trim() || '';
     let parsed: any;
     try { parsed = JSON.parse(texto); } catch { _ultimoError = 'JSON invalido: ' + texto.slice(0, 200); return null; }
